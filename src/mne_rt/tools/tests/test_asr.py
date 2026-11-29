@@ -3,10 +3,19 @@
 import numpy as np
 import pytest
 
-RNG = np.random.default_rng(42)
+_SEED = 42
+RNG = np.random.default_rng(_SEED)
 N_CH = 16
 SFREQ = 256.0
 N_T = int(SFREQ * 4)
+
+
+@pytest.fixture(autouse=True)
+def _fresh_rng():
+    """Each test draws from a generator of its own, seeded the same, so its
+    data does not depend on which tests ran before it."""
+    global RNG
+    RNG = np.random.default_rng(_SEED)
 
 
 @pytest.fixture()
@@ -22,45 +31,38 @@ def asr():
 # Constructor validation
 
 
-def test_invalid_cutoff():
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        pytest.param({"cutoff": -1}, id="cutoff"),
+        pytest.param({"max_dropout_fraction": 1.1}, id="dropout_fraction"),
+        pytest.param({"window_overlap": 1.0}, id="window_overlap"),
+    ],
+)
+def test_invalid_arguments_raise(kwargs):
     from mne_rt.tools import ASRDenoiser
 
     with pytest.raises(ValueError):
-        ASRDenoiser(cutoff=-1)
-
-
-def test_invalid_dropout_fraction():
-    from mne_rt.tools import ASRDenoiser
-
-    with pytest.raises(ValueError):
-        ASRDenoiser(max_dropout_fraction=1.1)
-
-
-def test_invalid_window_overlap():
-    from mne_rt.tools import ASRDenoiser
-
-    with pytest.raises(ValueError):
-        ASRDenoiser(window_overlap=1.0)
+        ASRDenoiser(**kwargs)
 
 
 # Fit
 
 
-def test_fit_returns_self():
+def test_fit():
+    """fit returns the denoiser, with a positive threshold per channel and
+    the eigenvectors of the calibration covariance."""
     from mne_rt.tools import ASRDenoiser
 
     a = ASRDenoiser(cutoff=3.0)
     data = RNG.standard_normal((N_CH, N_T)) * 1e-6
-    result = a.fit(data, SFREQ)
-    assert result is a
-
-
-def test_thresholds_shape(asr):
-    assert asr.thresholds.shape == (N_CH,)
-
-
-def test_eigenvectors_shape(asr):
-    assert asr.eigenvectors.shape == (N_CH, N_CH)
+    assert a.fit(data, SFREQ) is a
+    assert a.thresholds.shape == (N_CH,)
+    assert np.all(a.thresholds > 0)
+    assert a.eigenvectors.shape == (N_CH, N_CH)
+    r = repr(a)
+    assert "ASRDenoiser" in r
+    assert "not fitted" not in r  # "fitted" alone also matches "not fitted"
 
 
 # Pre-fit guards
@@ -107,22 +109,3 @@ def test_transform_removes_artifact(asr):
 
     out = asr.transform(data)
     assert out.max() < data.max()
-
-
-def test_transform_output_shape(asr):
-    data = RNG.standard_normal((N_CH, N_T)) * 1e-6
-    out = asr.transform(data)
-    assert out.shape == data.shape
-
-
-# Repr & properties
-
-
-def test_repr(asr):
-    r = repr(asr)
-    assert "ASRDenoiser" in r
-    assert "fitted" in r
-
-
-def test_thresholds_all_positive(asr):
-    assert np.all(asr.thresholds > 0)

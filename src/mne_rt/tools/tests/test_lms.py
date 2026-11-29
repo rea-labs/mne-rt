@@ -7,26 +7,34 @@ import pytest
 
 from mne_rt.tools.lms import AdaptiveLMSFilter
 
-RNG = np.random.default_rng(0)
+_SEED = 0
+RNG = np.random.default_rng(_SEED)
 N_CH = 6
 N_T = 500
+
+
+@pytest.fixture(autouse=True)
+def _fresh_rng():
+    """Each test draws from a generator of its own, seeded the same, so its
+    data does not depend on which tests ran before it."""
+    global RNG
+    RNG = np.random.default_rng(_SEED)
+
 
 # Constructor validation
 
 
-def test_invalid_mu_raises():
-    with pytest.raises(ValueError, match="mu"):
-        AdaptiveLMSFilter(mu=0.0)
-
-
-def test_negative_mu_raises():
-    with pytest.raises(ValueError, match="mu"):
-        AdaptiveLMSFilter(mu=-0.01)
-
-
-def test_invalid_n_taps_raises():
-    with pytest.raises(ValueError, match="n_taps"):
-        AdaptiveLMSFilter(n_taps=0)
+@pytest.mark.parametrize(
+    "kwargs, match",
+    [
+        pytest.param({"mu": 0.0}, "mu", id="mu"),
+        pytest.param({"mu": -0.01}, "mu", id="negative_mu"),
+        pytest.param({"n_taps": 0}, "n_taps", id="n_taps"),
+    ],
+)
+def test_invalid_arguments_raise(kwargs, match):
+    with pytest.raises(ValueError, match=match):
+        AdaptiveLMSFilter(**kwargs)
 
 
 def test_default_params():
@@ -49,13 +57,6 @@ def test_fit_returns_self():
 # transform
 
 
-def test_transform_shape_preserved():
-    filt = AdaptiveLMSFilter()
-    data = RNG.standard_normal((N_CH, N_T))
-    out = filt.transform(data)
-    assert out.shape == data.shape
-
-
 def test_transform_sets_weights_after_first_call():
     filt = AdaptiveLMSFilter(n_taps=5)
     assert filt.weights_ is None
@@ -69,6 +70,7 @@ def test_reference_channel_passes_through_unchanged():
     filt = AdaptiveLMSFilter(ref_ch_idx=2)
     data = RNG.standard_normal((N_CH, N_T))
     out = filt.transform(data)
+    assert out.shape == data.shape
     np.testing.assert_array_equal(out[2], data[2])
 
 
@@ -106,20 +108,13 @@ def test_attenuates_correlated_artifact():
 # reset
 
 
-def test_reset_clears_weights():
-    filt = AdaptiveLMSFilter()
+def test_reset_then_transform_restarts_adaptation():
+    filt = AdaptiveLMSFilter(n_taps=3)
     data = RNG.standard_normal((N_CH, N_T))
     filt.transform(data)
     assert filt.weights_ is not None
     filt.reset()
     assert filt.weights_ is None
-
-
-def test_reset_then_transform_restarts_adaptation():
-    filt = AdaptiveLMSFilter(n_taps=3)
-    data = RNG.standard_normal((N_CH, N_T))
-    filt.transform(data)
-    filt.reset()
     filt.transform(data)
     # Should behave the same as a freshly constructed filter given the same input
     fresh = AdaptiveLMSFilter(n_taps=3)

@@ -35,35 +35,19 @@ def _sine_data(freq_hz, sfreq=SFREQ, n_samples=N_SAMPLES, n_channels=N_CHANNELS,
     return np.tile(signal, (n_channels, 1))
 
 
-# Phase is in [-π, π]
+# Phase is in [-π, π], amplitude non-negative, both floats
 
 
-def test_phase_range_random():
-    rng = np.random.default_rng(0)
-    data = rng.standard_normal((N_CHANNELS, N_SAMPLES))
-    phase, _ = compute_instantaneous_phase(data, SFREQ, (8.0, 13.0))
+@pytest.mark.parametrize("signal", ["random", "sine"])
+def test_phase_and_amplitude_ranges(signal):
+    if signal == "random":
+        data = np.random.default_rng(0).standard_normal((N_CHANNELS, N_SAMPLES))
+    else:
+        data = _sine_data(10.0)
+    phase, amplitude = compute_instantaneous_phase(data, SFREQ, (8.0, 13.0))
+    assert isinstance(phase, float)
+    assert isinstance(amplitude, float)
     assert -math.pi <= phase <= math.pi
-
-
-def test_phase_range_pure_sine():
-    data = _sine_data(10.0)
-    phase, _ = compute_instantaneous_phase(data, SFREQ, (8.0, 13.0))
-    assert -math.pi <= phase <= math.pi
-
-
-# Amplitude is non-negative
-
-
-def test_amplitude_non_negative_random():
-    rng = np.random.default_rng(1)
-    data = rng.standard_normal((N_CHANNELS, N_SAMPLES))
-    _, amplitude = compute_instantaneous_phase(data, SFREQ, (8.0, 13.0))
-    assert amplitude >= 0.0
-
-
-def test_amplitude_non_negative_sine():
-    data = _sine_data(10.0)
-    _, amplitude = compute_instantaneous_phase(data, SFREQ, (8.0, 13.0))
     assert amplitude >= 0.0
 
 
@@ -121,16 +105,6 @@ def test_channel_indices_none_uses_all():
     )
     assert phase_none == pytest.approx(phase_all, abs=1e-10)
     assert amp_none == pytest.approx(amp_all, abs=1e-10)
-
-
-# Return types
-
-
-def test_return_types():
-    data = _sine_data(10.0)
-    phase, amp = compute_instantaneous_phase(data, SFREQ, (8.0, 13.0))
-    assert isinstance(phase, float)
-    assert isinstance(amp, float)
 
 
 # timed
@@ -361,10 +335,6 @@ def test_compute_fft_shapes():
     assert fft_window.shape == (256,)
     assert len(freq_band) == len(freq_band_idxs)
     assert np.all(frequencies[freq_band_idxs] == freq_band)
-
-
-def test_compute_fft_freq_band_within_range():
-    _, freq_band, _, _ = compute_fft(sfreq=256.0, winsize=1.0, freq_range=(8.0, 13.0))
     assert np.all(freq_band >= 8.0) and np.all(freq_band <= 13.0)
 
 
@@ -397,13 +367,7 @@ def test_remove_blinks_lms_shape_preserved():
     data = rng.standard_normal((6, 500))
     cleaned = remove_blinks_lms(data, ref_ch_idx=0)
     assert cleaned.shape == data.shape
-
-
-def test_remove_blinks_lms_reference_channel_unchanged():
-    rng = np.random.default_rng(0)
-    data = rng.standard_normal((6, 500))
-    cleaned = remove_blinks_lms(data, ref_ch_idx=0)
-    np.testing.assert_array_equal(cleaned[0], data[0])
+    np.testing.assert_array_equal(cleaned[0], data[0])  # the reference, unchanged
 
 
 def test_remove_blinks_lms_attenuates_correlated_artifact():
@@ -425,45 +389,27 @@ def test_remove_blinks_lms_attenuates_correlated_artifact():
 
 
 def test_weight_to_degree_map_shapes():
+    """With all edge weights = 1, every node's degree equals n_nodes - 1 (a
+    fully-connected unweighted graph); the adjoint maps back to the edges."""
     n_nodes = 5
     n_edges = n_nodes * (n_nodes - 1) // 2
     k, kt = weight_to_degree_map(n_nodes)
-    w = np.ones(n_edges)
-    d = k(w)
-    assert d.shape == (n_nodes,)
-    w_back = kt(d)
-    assert w_back.shape == (n_edges,)
-
-
-def test_weight_to_degree_map_unit_weights_give_complete_graph_degree():
-    """With all edge weights = 1, every node's degree equals n_nodes - 1
-    (a fully-connected unweighted graph)."""
-    n_nodes = 4
-    n_edges = n_nodes * (n_nodes - 1) // 2
-    k, _ = weight_to_degree_map(n_nodes)
     d = k(np.ones(n_edges))
+    assert d.shape == (n_nodes,)
     np.testing.assert_allclose(d, np.full(n_nodes, n_nodes - 1))
+    assert kt(d).shape == (n_edges,)
 
 
 # log_degree_barrier (2-node analytic fast path — no pyunlocbox needed)
 
 
 def test_log_degree_barrier_two_node_shape():
+    """A symmetric, non-negative 2 x 2 adjacency with a zero diagonal."""
     signals = np.array([[0.0, 1.0, 2.0], [1.0, 1.0, 1.0]])
     mat = log_degree_barrier(signals, dist_type="euclidean", alpha=1.0, beta=0.1)
     assert mat.shape == (2, 2)
-
-
-def test_log_degree_barrier_two_node_symmetric_zero_diagonal():
-    signals = np.array([[0.0, 1.0, 2.0], [1.0, 1.0, 1.0]])
-    mat = log_degree_barrier(signals, dist_type="euclidean", alpha=1.0, beta=0.1)
     assert mat[0, 0] == 0.0 and mat[1, 1] == 0.0
     assert mat[0, 1] == pytest.approx(mat[1, 0])
-
-
-def test_log_degree_barrier_two_node_nonnegative():
-    signals = np.array([[0.0, 1.0, 2.0], [1.0, 1.0, 1.0]])
-    mat = log_degree_barrier(signals, dist_type="euclidean", alpha=1.0, beta=0.1)
     assert np.all(mat >= 0.0)
 
 
@@ -491,59 +437,17 @@ def _lagged_pair(seed=3, sfreq=500.0, n_times=2000, phase=0.9):
     )[np.newaxis]
 
 
-def test_cohy_imag_agrees_with_native_imcoh_when_available():
-    """Cross-check the remap against native ``imcoh`` where the version has it.
-
-    ``spectral_connectivity_time`` gained ``imcoh`` in mne-connectivity 0.9;
-    before that it raised ``KeyError``. We request ``cohy`` and take the
-    imaginary part on every version, so results do not silently change with the
-    resolved dependency. This test asserts the two agree where both exist, and
-    otherwise documents the gap the remap works around.
-    """
-    mne_connectivity = pytest.importorskip("mne_connectivity")
-    data = _lagged_pair()
-    indices = (np.array([0]), np.array([1]))
-    kwargs = dict(
-        freqs=np.linspace(8, 13, 6),
-        indices=indices,
-        sfreq=500.0,
-        fmin=8,
-        fmax=13,
-        faverage=True,
-        mode="cwt_morlet",
-        n_cycles=5,
-        average=False,
-        verbose=False,
-    )
-
-    remapped = float(
-        np.imag(
-            np.asarray(
-                mne_connectivity.spectral_connectivity_time(
-                    data, method="cohy", **kwargs
-                ).get_data()
-            ).ravel()[0]
-        )
-    )
-
-    try:
-        native = np.asarray(
-            mne_connectivity.spectral_connectivity_time(data, method="imcoh", **kwargs).get_data()
-        ).ravel()[0]
-    except KeyError:
-        # mne-connectivity < 0.9 — exactly the gap resolve_connectivity_method
-        # exists for. The remap must still produce a usable, non-trivial value.
-        assert abs(remapped) > 1e-6
-        return
-
-    np.testing.assert_allclose(remapped, float(np.real(native)), atol=1e-9)
-
-
 def test_cohy_imag_matches_epochs_imcoh():
     """imag(cohy) is imcoh by definition — check against the epochs implementation.
 
     ``spectral_connectivity_epochs`` has had ``imcoh`` all along, so this holds
     on every supported mne-connectivity version.
+
+    And against native ``imcoh`` where the version has it:
+    ``spectral_connectivity_time`` gained ``imcoh`` in mne-connectivity 0.9;
+    before that it raised ``KeyError``. We request ``cohy`` and take the
+    imaginary part on every version, so results do not silently change with the
+    resolved dependency.
     """
     mne_connectivity = pytest.importorskip("mne_connectivity")
     sfreq = 500.0
@@ -585,6 +489,30 @@ def test_cohy_imag_matches_epochs_imcoh():
     assert np.sign(got) == np.sign(expected)
     assert abs(got - expected) < 0.1
 
+    try:
+        native = np.asarray(
+            mne_connectivity.spectral_connectivity_time(
+                data,
+                freqs=np.linspace(8, 13, 6),
+                indices=indices,
+                sfreq=sfreq,
+                fmin=8,
+                fmax=13,
+                faverage=True,
+                mode="cwt_morlet",
+                method="imcoh",
+                n_cycles=5,
+                average=False,
+                verbose=False,
+            ).get_data()
+        ).ravel()[0]
+    except KeyError:
+        # mne-connectivity < 0.9 — exactly the gap resolve_connectivity_method
+        # exists for. The remap must still produce a usable, non-trivial value.
+        assert abs(got) > 1e-6
+    else:
+        np.testing.assert_allclose(got, float(np.real(native)), atol=1e-9)
+
 
 # resolve_n_cycles
 
@@ -615,14 +543,26 @@ def test_resolve_n_cycles_rejects_wavelet_longer_than_window():
         resolve_n_cycles(np.array([4.0, 8.0]), 5, winsize=1.0)
 
 
-def test_resolve_n_cycles_error_names_the_offending_frequency():
-    with pytest.raises(ValueError, match="4 Hz"):
-        resolve_n_cycles(np.array([4.0, 20.0]), 5, winsize=1.0)
-
-
-def test_resolve_n_cycles_rejects_unknown_string():
-    with pytest.raises(ValueError, match="'auto'"):
-        resolve_n_cycles(np.array([10.0]), "sensible", winsize=2.0)
+@pytest.mark.parametrize(
+    "args, kwargs, match",
+    [
+        pytest.param(
+            (np.array([4.0, 20.0]), 5),
+            {"winsize": 1.0},
+            "4 Hz",
+            id="offending_frequency",
+        ),
+        pytest.param(
+            (np.array([10.0]), "sensible"),
+            {"winsize": 2.0},
+            "'auto'",
+            id="unknown_string",
+        ),
+    ],
+)
+def test_invalid_arguments_raise(args, kwargs, match):
+    with pytest.raises(ValueError, match=match):
+        resolve_n_cycles(*args, **kwargs)
 
 
 def test_resolve_n_cycles_matches_upstream_constraint():
@@ -655,3 +595,115 @@ def test_aperiodic_fit_finds_the_slope_and_the_alpha_peak():
     aperiodic, peaks = estimate_aperiodic_component(raw, picks="eeg", method="welch")
     assert 0.6 < aperiodic[1] < 1.4  # the 1/f exponent
     assert any(abs(p[0] - 10) < 1 for p in peaks)
+
+
+# _compute_inv_operator — source-space plumbing
+
+
+@pytest.fixture(scope="module")
+def whole_volume(baseline_raw, fs_subjects_dir):
+    """The whole-brain 5 mm volume model, beamformer-only: built once, as three
+    tests read it and each build takes several seconds."""
+    from mne_rt.tools import _compute_inv_operator
+
+    inv, fwd, noise_cov, src, _ = _compute_inv_operator(
+        baseline_raw, subjects_fs_dir=fs_subjects_dir, src_type="volume", make_inverse=False
+    )
+    return inv, fwd, noise_cov, src
+
+
+@pytest.mark.slow
+def test_compute_inv_operator_surface_unchanged(baseline_raw, fs_subjects_dir):
+    """The default path must stay a surface model with a minimum-norm inverse."""
+    from mne.minimum_norm import InverseOperator
+
+    from mne_rt.tools import _compute_inv_operator
+
+    inv, fwd, noise_cov, src, _ = _compute_inv_operator(
+        baseline_raw, subjects_fs_dir=fs_subjects_dir
+    )
+    assert isinstance(inv, InverseOperator)
+    assert src.kind == "surface"
+    assert fwd["nsource"] == 20484  # fsaverage ico-5, both hemispheres
+    assert noise_cov is not None
+
+
+@pytest.mark.slow
+def test_lcmv_round_trip_on_a_volume_source_space(baseline_raw, whole_volume):
+    """The volume model is a beamformer-only, whole-brain grid; a beamformer
+    built from its forward and covariances applies to a window."""
+    import mne
+    from mne.beamformer import apply_lcmv_raw, make_lcmv
+
+    inv, fwd, noise_cov, src = whole_volume
+    assert inv is None  # beamformer-only session
+    assert src.kind == "volume"
+    assert fwd["nsource"] > 10000  # prebuilt 5 mm whole-brain grid
+
+    # exactly what RTStream._prepare_raw_array does to each window
+    window = mne.io.RawArray(baseline_raw.get_data()[:, :250], baseline_raw.info, verbose=False)
+    window.set_eeg_reference("average", projection=True, verbose=False)
+    data_cov = mne.compute_raw_covariance(window, method="empirical", verbose=False)
+
+    filters = make_lcmv(
+        window.info,
+        fwd,
+        data_cov,
+        reg=0.05,
+        noise_cov=noise_cov,
+        pick_ori="max-power",
+        weight_norm="unit-noise-gain",
+        rank=None,
+        verbose=False,
+    )
+    assert filters["is_free_ori"] is False  # required by the cached-kernel path
+    stc = apply_lcmv_raw(window, filters, verbose=False)
+    assert stc.data.shape[1] == 250
+    assert np.all(np.isfinite(stc.data))
+
+
+@pytest.mark.slow
+def test_volume_labels_restriction_shrinks_the_source_space(
+    baseline_raw, fs_subjects_dir, whole_volume
+):
+    """The performance lever: build the grid from the ROIs, not the whole brain."""
+    from mne_rt.tools import _compute_inv_operator
+
+    whole = whole_volume[1]
+    _, restricted, _, _, _ = _compute_inv_operator(
+        baseline_raw,
+        subjects_fs_dir=fs_subjects_dir,
+        src_type="volume",
+        volume_labels=[
+            "ctx-lh-parsopercularis",
+            "ctx-lh-parstriangularis",
+            "ctx-lh-superiortemporal",
+            "ctx-lh-supramarginal",
+            "Left-Hippocampus",
+        ],
+        make_inverse=False,
+    )
+    assert restricted["nsource"] < whole["nsource"] / 10
+
+
+@pytest.mark.slow
+def test_volume_inverse_forces_free_orientation(baseline_raw, fs_subjects_dir):
+    """loose=0.2 is illegal without a cortical surface; it must be coerced."""
+    from mne_rt.tools import _compute_inv_operator
+
+    inv, _, _, _, _ = _compute_inv_operator(
+        baseline_raw,
+        subjects_fs_dir=fs_subjects_dir,
+        src_type="volume",
+        loose=0.2,
+        depth=0.8,
+        make_inverse=True,
+    )
+    assert inv is not None
+
+
+def test_compute_inv_operator_rejects_bad_src_type(baseline_raw):
+    from mne_rt.tools import _compute_inv_operator
+
+    with pytest.raises(ValueError, match="src_type"):
+        _compute_inv_operator(baseline_raw, src_type="mixed")

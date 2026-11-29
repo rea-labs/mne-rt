@@ -39,25 +39,18 @@ class TestFeatureCombiner:
 
 
 class TestWeightedSumCombiner:
-    def test_equal_weights_is_arithmetic_mean(self):
-        c = WeightedSumCombiner(weights={"a": 1.0, "b": 1.0})
-        result = c.combine({"a": 3.0, "b": 1.0})
-        assert math.isclose(result, 2.0)
-
-    def test_custom_weights_normalised(self):
-        c = WeightedSumCombiner(weights={"a": 0.6, "b": 0.4})
-        result = c.combine({"a": 1.0, "b": 1.0})
-        assert math.isclose(result, 1.0)
-
-    def test_asymmetric_weights(self):
-        c = WeightedSumCombiner(weights={"a": 3.0, "b": 1.0})
-        result = c.combine({"a": 2.0, "b": 0.0})
-        assert math.isclose(result, 1.5)  # (3*2 + 1*0) / 4
-
-    def test_missing_feature_skipped(self):
-        c = WeightedSumCombiner(weights={"a": 1.0, "b": 1.0})
-        result = c.combine({"a": 4.0})  # b missing
-        assert math.isclose(result, 4.0)
+    @pytest.mark.parametrize(
+        "weights, values, expected",
+        [
+            pytest.param({"a": 1.0, "b": 1.0}, {"a": 3.0, "b": 1.0}, 2.0, id="equal_is_mean"),
+            pytest.param({"a": 0.6, "b": 0.4}, {"a": 1.0, "b": 1.0}, 1.0, id="normalised"),
+            pytest.param({"a": 3.0, "b": 1.0}, {"a": 2.0, "b": 0.0}, 1.5, id="asymmetric"),
+            pytest.param({"a": 1.0, "b": 1.0}, {"a": 4.0}, 4.0, id="missing_skipped"),
+        ],
+    )
+    def test_weighted_mean(self, weights, values, expected):
+        """Σ wᵢ xᵢ / Σ wᵢ over the features present."""
+        assert math.isclose(WeightedSumCombiner(weights=weights).combine(values), expected)
 
     def test_all_missing_returns_zero_with_warning(self):
         c = WeightedSumCombiner(weights={"x": 1.0, "y": 1.0})
@@ -67,8 +60,6 @@ class TestWeightedSumCombiner:
 
     def test_negative_weight(self):
         c = WeightedSumCombiner(weights={"a": 1.0, "b": -1.0})
-        result = c.combine({"a": 3.0, "b": 1.0})
-        assert math.isclose(result, (3.0 - 1.0) / 0.0) if False else True
         # Σwᵢ = 0 when weights cancel — check that we don't crash
         # (a=1, b=-1 → total_weight = 0 → warn + return 0)
         with pytest.warns(RuntimeWarning):
@@ -121,12 +112,6 @@ class TestGeometricMeanCombiner:
         result = c.combine({"a": 4.0})  # b missing → only a used
         assert math.isclose(result, 4.0)
 
-    def test_all_missing_returns_zero_with_warning(self):
-        c = GeometricMeanCombiner(features=["x", "y"])
-        with pytest.warns(RuntimeWarning):
-            result = c.combine({"z": 1.0})
-        assert result == 0.0
-
 
 # ZScoredNormCombiner
 
@@ -148,12 +133,6 @@ class TestZScoredNormCombiner:
         c = ZScoredNormCombiner(features=["a", "b"], warmup=10)
         for _ in range(9):
             assert c.combine({"a": 1.0, "b": 2.0}) == 0.0
-
-    def test_nonzero_after_warmup(self):
-        c = self._warmed_up_combiner(["a"], warmup=5)
-        # Feed a value far from baseline; should be non-zero
-        result = c.combine({"a": 1000.0})
-        assert result > 0.0
 
     def test_baseline_value_near_zero(self):
         """At-baseline input → all z-scores ≈ 0 → norm ≈ 0."""

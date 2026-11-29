@@ -3,10 +3,19 @@
 import numpy as np
 import pytest
 
-RNG = np.random.default_rng(42)
+_SEED = 42
+RNG = np.random.default_rng(_SEED)
 SFREQ = 256.0
 N_CH = 8
 N_SAMPLES = 512  # 2-second window at 256 Hz
+
+
+@pytest.fixture(autouse=True)
+def _fresh_rng():
+    """Each test draws from a generator of its own, seeded the same, so its
+    data does not depend on which tests ran before it."""
+    global RNG
+    RNG = np.random.default_rng(_SEED)
 
 
 # Fixtures
@@ -39,25 +48,19 @@ def clean_data():
 # Constructor validation
 
 
-def test_invalid_method(fake_info):
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        pytest.param({"method": "invalid_criterion"}, id="method"),
+        pytest.param({"flat_threshold": -1e-8}, id="flat_threshold"),
+        pytest.param({"min_bad_frac": 0.0}, id="min_bad_frac"),
+    ],
+)
+def test_invalid_arguments_raise(fake_info, kwargs):
     from mne_rt.tools import BadChannelDetector
 
     with pytest.raises(ValueError):
-        BadChannelDetector(fake_info, method="invalid_criterion")
-
-
-def test_invalid_flat_threshold(fake_info):
-    from mne_rt.tools import BadChannelDetector
-
-    with pytest.raises(ValueError):
-        BadChannelDetector(fake_info, flat_threshold=-1e-8)
-
-
-def test_invalid_min_bad_frac(fake_info):
-    from mne_rt.tools import BadChannelDetector
-
-    with pytest.raises(ValueError):
-        BadChannelDetector(fake_info, min_bad_frac=0.0)
+        BadChannelDetector(fake_info, **kwargs)
 
 
 def test_method_all(fake_info):
@@ -109,11 +112,15 @@ def test_flat_channel_detected(fake_info, clean_data):
     assert ch_names[0] in bad
 
 
-def test_good_channels_not_flagged_as_flat(detector, clean_data):
+def test_good_channels_not_flagged_as_flat(fake_info, clean_data):
+    """The flat criterion alone: normal-amplitude data is never flat. (With
+    every criterion, random draws occasionally flag a channel as noisy.)"""
+    from mne_rt.tools import BadChannelDetector
+
+    detector = BadChannelDetector(fake_info, method=["flat"])
     for _ in range(35):  # fill history
         detector.update(clean_data)
-    # Normal amplitude data should not trigger flat criterion
-    assert len(detector.bad_channels_) == 0 or True  # allow for numerical edge cases
+    assert detector.bad_channels_ == []
 
 
 # Variance (noisy) channel detection
@@ -175,21 +182,14 @@ def test_update_wrong_shape(detector):
         detector.update(np.zeros((N_CH + 1, N_SAMPLES)))
 
 
-# n_windows_ counter
-
-
-def test_n_windows_increments(detector, clean_data):
-    for i in range(5):
-        detector.update(clean_data)
-    assert detector.n_windows_ == 5
-
-
 # Scores in [0, 1]
 
 
 def test_scores_range(detector, clean_data):
+    """Each update counts a window; every score is a fraction of them."""
     for _ in range(10):
         detector.update(clean_data)
+    assert detector.n_windows_ == 10
     for score in detector.scores_.values():
         assert 0.0 <= score <= 1.0
 
@@ -197,17 +197,14 @@ def test_scores_range(detector, clean_data):
 # get_bad_channels / get_scores
 
 
-def test_get_bad_channels_returns_list(detector, clean_data):
+def test_get_scores_returns_dict(detector, clean_data, fake_info):
     detector.update(clean_data)
-    bad = detector.get_bad_channels()
-    assert isinstance(bad, list)
-
-
-def test_get_scores_returns_dict(detector, clean_data):
-    detector.update(clean_data)
+    assert isinstance(detector.get_bad_channels(), list)
     scores = detector.get_scores()
     assert isinstance(scores, dict)
-    assert set(scores.keys()) == set(fake_info["ch_names"]) if False else True
+    # It read `fake_info` without the fixture, never failing only because
+    # `if False` skipped the expression.
+    assert set(scores) == set(fake_info["ch_names"])
 
 
 # Rolling vote — min_bad_frac

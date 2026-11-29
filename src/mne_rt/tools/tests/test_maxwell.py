@@ -3,7 +3,17 @@
 import numpy as np
 import pytest
 
-RNG = np.random.default_rng(0)
+_SEED = 0
+RNG = np.random.default_rng(_SEED)
+
+
+@pytest.fixture(autouse=True)
+def _fresh_rng():
+    """Each test draws from a generator of its own, seeded the same, so its
+    data does not depend on which tests ran before it."""
+    global RNG
+    RNG = np.random.default_rng(_SEED)
+
 
 # `meg_info` fixture is shared via conftest.py
 
@@ -11,25 +21,19 @@ RNG = np.random.default_rng(0)
 # Group A — interface tests (no MEG data needed)
 
 
-def test_invalid_int_order():
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        pytest.param({"int_order": 0}, id="int_order"),
+        pytest.param({"ext_order": -1}, id="ext_order"),
+        pytest.param({"st_correlation": 1.5}, id="st_correlation"),
+    ],
+)
+def test_invalid_arguments_raise(kwargs):
     from mne_rt.tools import RTMaxwellFilter
 
     with pytest.raises(ValueError):
-        RTMaxwellFilter(int_order=0)
-
-
-def test_invalid_ext_order():
-    from mne_rt.tools import RTMaxwellFilter
-
-    with pytest.raises(ValueError):
-        RTMaxwellFilter(ext_order=-1)
-
-
-def test_invalid_st_correlation():
-    from mne_rt.tools import RTMaxwellFilter
-
-    with pytest.raises(ValueError):
-        RTMaxwellFilter(st_correlation=1.5)
+        RTMaxwellFilter(**kwargs)
 
 
 def test_mode_sss():
@@ -70,15 +74,6 @@ def test_repr_unfitted():
     assert "not fitted" in r
 
 
-def test_repr_fitted_state(meg_info):
-    from mne_rt.tools import RTMaxwellFilter
-
-    filt = RTMaxwellFilter()
-    filt.fit(meg_info)
-    r = repr(filt)
-    assert "fitted" in r
-
-
 def test_default_params():
     from mne_rt.tools import RTMaxwellFilter
 
@@ -98,33 +93,19 @@ def test_default_params():
 # Group B — integration tests (skip if MNE sample data absent)
 
 
-def test_fit_sss_sets_fitted(meg_info):
+def test_fit(meg_info):
+    """One fit of the 306-channel basis: fitted, with a 2-D SSS projector, and
+    a transform that keeps the data's shape."""
     from mne_rt.tools import RTMaxwellFilter
 
     filt = RTMaxwellFilter()
     filt.fit(meg_info)
     assert filt._fitted is True
-
-
-def test_sss_projector_shape(meg_info):
-    from mne_rt.tools import RTMaxwellFilter
-
-    filt = RTMaxwellFilter()
-    filt.fit(meg_info)
+    assert "not fitted" not in repr(filt)  # "fitted" alone also matches it
     P = filt.sss_projector
     assert isinstance(P, np.ndarray)
     assert P.ndim == 2
 
-
-def test_transform_shape(meg_info):
-    import mne
-
-    from mne_rt.tools import RTMaxwellFilter
-
-    filt = RTMaxwellFilter()
-    filt.fit(meg_info)
-
     n_ch = len(meg_info["ch_names"])
     data = RNG.standard_normal((n_ch, 250))
-    out = filt.transform(data)
-    assert out.shape == data.shape
+    assert filt.transform(data).shape == data.shape

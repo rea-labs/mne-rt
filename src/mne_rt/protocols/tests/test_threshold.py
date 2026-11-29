@@ -8,29 +8,19 @@ from mne_rt.protocols import ThresholdProtocol
 # Constructor validation
 
 
-def test_invalid_direction():
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        pytest.param({"direction": "sideways"}, id="direction"),
+        pytest.param({"adapt_rate": 0.0}, id="adapt_rate"),
+        pytest.param({"target_hit_rate": 1.5}, id="target_hit_rate"),
+        pytest.param({"smoothing": 1.0}, id="smoothing"),
+        pytest.param({"history_len": 4}, id="history_len"),
+    ],
+)
+def test_invalid_arguments_raise(kwargs):
     with pytest.raises(ValueError):
-        ThresholdProtocol(direction="sideways")
-
-
-def test_invalid_adapt_rate():
-    with pytest.raises(ValueError):
-        ThresholdProtocol(adapt_rate=0.0)
-
-
-def test_invalid_target_hit_rate():
-    with pytest.raises(ValueError):
-        ThresholdProtocol(target_hit_rate=1.5)
-
-
-def test_invalid_smoothing():
-    with pytest.raises(ValueError):
-        ThresholdProtocol(smoothing=1.0)
-
-
-def test_invalid_history_len():
-    with pytest.raises(ValueError):
-        ThresholdProtocol(history_len=4)
+        ThresholdProtocol(**kwargs)
 
 
 # Defaults
@@ -45,40 +35,30 @@ def test_defaults():
     assert proto.hit_rate == 0.0
 
 
-# Basic crossing behaviour
+# Basic crossing behaviour. The magnitude is a distance in sigma, so the
+# history needs some spread before one can be reported; a single observation
+# has none.
 
 
-def test_up_crossing():
-    proto = ThresholdProtocol(threshold=1.0, direction="up")
-    # The magnitude is a distance in sigma, so the history needs some spread
-    # before one can be reported; a single observation has none.
-    proto.evaluate(0.5)
-    proto.evaluate(1.5)
-    crossed, mag = proto.evaluate(2.0)
-    assert crossed
-    assert mag > 0.0
-
-
-def test_up_no_crossing():
-    proto = ThresholdProtocol(threshold=1.0, direction="up")
-    crossed, mag = proto.evaluate(0.5)
-    assert not crossed
-    assert mag == 0.0
-
-
-def test_down_crossing():
-    proto = ThresholdProtocol(threshold=1.0, direction="down")
-    proto.evaluate(1.5)
-    proto.evaluate(0.8)
-    crossed, mag = proto.evaluate(0.5)
-    assert crossed
-    assert mag > 0.0
-
-
-def test_down_no_crossing():
-    proto = ThresholdProtocol(threshold=1.0, direction="down")
-    crossed, mag = proto.evaluate(2.0)
-    assert not crossed
+@pytest.mark.parametrize(
+    "direction, history, value, crossed",
+    [
+        pytest.param("up", [0.5, 1.5], 2.0, True, id="up_crossing"),
+        pytest.param("up", [], 0.5, False, id="up_no_crossing"),
+        pytest.param("down", [1.5, 0.8], 0.5, True, id="down_crossing"),
+        pytest.param("down", [], 2.0, False, id="down_no_crossing"),
+    ],
+)
+def test_crossing(direction, history, value, crossed):
+    proto = ThresholdProtocol(threshold=1.0, direction=direction)
+    for v in history:
+        proto.evaluate(v)
+    got_crossed, mag = proto.evaluate(value)
+    assert got_crossed == crossed
+    if crossed:
+        assert mag > 0.0
+    else:
+        assert mag == 0.0
 
 
 # Threshold get/set
@@ -94,15 +74,11 @@ def test_threshold_setter():
 # current_threshold
 
 
-def test_current_threshold_matches_threshold():
-    proto = ThresholdProtocol(threshold=2.5)
-    assert proto.current_threshold == proto.threshold == 2.5
-
-
 def test_current_threshold_tracks_adaptive_updates():
     proto = ThresholdProtocol(
         threshold=0.0, direction="up", adaptive=True, target_hit_rate=0.5, history_len=10
     )
+    assert proto.current_threshold == proto.threshold == 0.0
     # The adaptive step is scaled by the running spread, so the values must
     # vary: a constant signal correctly moves the threshold not at all.
     for i in range(20):
@@ -112,15 +88,6 @@ def test_current_threshold_tracks_adaptive_updates():
 
 
 # Adaptive mode
-
-
-def test_adaptive_threshold_rises_with_high_hit_rate():
-    proto = ThresholdProtocol(
-        threshold=0.0, direction="up", adaptive=True, target_hit_rate=0.5, history_len=10
-    )
-    for i in range(15):
-        proto.evaluate(100.0 + i)
-    assert proto.threshold > 0.0
 
 
 def test_non_adaptive_threshold_stays_fixed():

@@ -9,28 +9,18 @@ from mne_rt.protocols.sham import ShamProtocol
 # Constructor validation
 
 
-def test_invalid_sham_rate_negative():
-    inner = ThresholdProtocol()
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        pytest.param({"sham_rate": -0.1}, id="sham_rate_negative"),
+        pytest.param({"sham_rate": 1.1}, id="sham_rate_above_one"),
+        pytest.param({"buffer_len": 0}, id="buffer_len_zero"),
+        pytest.param({"buffer_len": -5}, id="buffer_len_negative"),
+    ],
+)
+def test_invalid_arguments_raise(kwargs):
     with pytest.raises(ValueError):
-        ShamProtocol(inner, sham_rate=-0.1)
-
-
-def test_invalid_sham_rate_above_one():
-    inner = ThresholdProtocol()
-    with pytest.raises(ValueError):
-        ShamProtocol(inner, sham_rate=1.1)
-
-
-def test_invalid_buffer_len_zero():
-    inner = ThresholdProtocol()
-    with pytest.raises(ValueError):
-        ShamProtocol(inner, buffer_len=0)
-
-
-def test_invalid_buffer_len_negative():
-    inner = ThresholdProtocol()
-    with pytest.raises(ValueError):
-        ShamProtocol(inner, buffer_len=-5)
+        ShamProtocol(ThresholdProtocol(), **kwargs)
 
 
 # Defaults
@@ -81,6 +71,10 @@ def test_sham_rate_approximate():
     for i in range(n):
         proto.evaluate(float(i))
     assert abs(proto.sham_fraction - 0.4) < 0.1
+    # The bookkeeping: one log entry per window, every window real or sham.
+    assert len(proto.sham_log) == n
+    assert proto.n_real + proto.n_sham == n
+    assert proto.sham_fraction == pytest.approx(proto.n_sham / n, abs=1e-12)
 
 
 # Inner protocol state always advances
@@ -117,41 +111,6 @@ def test_current_threshold_none_when_inner_lacks_it():
     assert proto.current_threshold is None
 
 
-# sham_log length
-
-
-def test_sham_log_length():
-    inner = ThresholdProtocol()
-    proto = ShamProtocol(inner, rng_seed=7)
-    for _ in range(30):
-        proto.evaluate(1.0)
-    assert len(proto.sham_log) == 30
-
-
-# n_real + n_sham == total evaluations
-
-
-def test_counts_sum_to_total():
-    inner = ThresholdProtocol()
-    proto = ShamProtocol(inner, sham_rate=0.3, rng_seed=99)
-    n = 100
-    for i in range(n):
-        proto.evaluate(float(i))
-    assert proto.n_real + proto.n_sham == n
-
-
-# sham_fraction property
-
-
-def test_sham_fraction_equals_n_sham_over_total():
-    inner = ThresholdProtocol()
-    proto = ShamProtocol(inner, sham_rate=0.5, rng_seed=1)
-    for i in range(40):
-        proto.evaluate(float(i))
-    expected = proto.n_sham / (proto.n_real + proto.n_sham)
-    assert abs(proto.sham_fraction - expected) < 1e-12
-
-
 # Reproducibility with rng_seed
 
 
@@ -174,7 +133,8 @@ def test_rng_seed_reproducibility():
 
 
 def test_reset_clears_state():
-    inner = ThresholdProtocol()
+    """Its own counts and log, and the inner protocol's state."""
+    inner = ZScoreProtocol(warmup_windows=5)
     proto = ShamProtocol(inner, sham_rate=0.5, rng_seed=0)
     for i in range(20):
         proto.evaluate(float(i))
@@ -182,14 +142,6 @@ def test_reset_clears_state():
     assert proto.n_real == 0
     assert proto.n_sham == 0
     assert proto.sham_log == []
-
-
-def test_reset_calls_inner_reset():
-    inner = ZScoreProtocol(warmup_windows=5)
-    proto = ShamProtocol(inner, rng_seed=0)
-    for i in range(10):
-        proto.evaluate(float(i))
-    proto.reset()
     assert inner.n_evaluated == 0
 
 

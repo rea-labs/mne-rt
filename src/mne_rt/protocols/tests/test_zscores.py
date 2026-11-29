@@ -8,29 +8,19 @@ from mne_rt.protocols import ZScoreProtocol
 # Constructor validation
 
 
-def test_invalid_direction():
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        pytest.param({"direction": "flat"}, id="direction"),
+        pytest.param({"warmup_windows": 0}, id="warmup_zero"),
+        pytest.param({"smoothing": 1.0}, id="smoothing"),
+        pytest.param({"min_std": 0.0}, id="min_std"),
+        pytest.param({"zscore_threshold": -0.5}, id="zscore_threshold"),
+    ],
+)
+def test_invalid_arguments_raise(kwargs):
     with pytest.raises(ValueError):
-        ZScoreProtocol(direction="flat")
-
-
-def test_invalid_warmup_zero():
-    with pytest.raises(ValueError):
-        ZScoreProtocol(warmup_windows=0)
-
-
-def test_invalid_smoothing():
-    with pytest.raises(ValueError):
-        ZScoreProtocol(smoothing=1.0)
-
-
-def test_invalid_min_std():
-    with pytest.raises(ValueError):
-        ZScoreProtocol(min_std=0.0)
-
-
-def test_invalid_zscore_threshold():
-    with pytest.raises(ValueError):
-        ZScoreProtocol(zscore_threshold=-0.5)
+        ZScoreProtocol(**kwargs)
 
 
 # Defaults
@@ -122,8 +112,8 @@ def test_magnitude_equals_abs_zscore_when_crossed():
     for i in range(5):
         proto.evaluate(float(i))
     crossed, mag = proto.evaluate(1000.0)
-    if crossed:
-        assert abs(mag - abs(proto.zscore)) < 1e-9
+    assert crossed  # under `if crossed:`, the check was skipped when it did not
+    assert abs(mag - abs(proto.zscore)) < 1e-9
 
 
 # Smoothing
