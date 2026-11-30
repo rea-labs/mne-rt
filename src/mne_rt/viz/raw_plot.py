@@ -35,6 +35,7 @@ from qtpy.QtWidgets import (
 )
 
 from mne_rt._logging import logger
+from mne_rt.viz import _panel, _theme
 from mne_rt.viz._decimate import peak_decimate
 from mne_rt.viz._layout import fit_to_screen
 
@@ -65,81 +66,7 @@ _TRACE_COLORS = [
 
 _TIME_WINDOW_OPTIONS = [5, 10, 20, 30, 60]
 
-_QSS = """
-QMainWindow, QWidget {
-    background-color: #1a1a2e;
-    color: #e0e0e0;
-    font-family: "Segoe UI", sans-serif;
-}
-QPushButton {
-    background-color: #16213e;
-    color: #d0d0e8;
-    border: 1px solid #0f3460;
-    border-radius: 5px;
-    padding: 5px 10px;
-    font-size: 12px;
-}
-QPushButton:hover  { background-color: #0f3460; }
-QPushButton:pressed { background-color: #533483; }
-QPushButton:checked {
-    background-color: #533483;
-    border-color: #a882dd;
-    color: #ffffff;
-}
-QComboBox {
-    background-color: #16213e;
-    color: #d0d0e8;
-    border: 1px solid #0f3460;
-    border-radius: 4px;
-    padding: 3px 6px;
-}
-QComboBox QAbstractItemView {
-    background-color: #16213e;
-    color: #d0d0e8;
-    selection-background-color: #0f3460;
-}
-QDoubleSpinBox, QSpinBox {
-    background-color: #16213e;
-    color: #d0d0e8;
-    border: 1px solid #0f3460;
-    border-radius: 4px;
-    padding: 2px 4px;
-}
-QGroupBox {
-    border: 1px solid #2a2a4a;
-    border-radius: 6px;
-    margin-top: 10px;
-    padding-top: 6px;
-    font-weight: bold;
-    font-size: 11px;
-    color: #8888aa;
-}
-QGroupBox::title {
-    subcontrol-origin: margin;
-    left: 8px;
-    padding: 0 4px;
-}
-QLabel  { color: #b0b0c8; font-size: 11px; }
-QCheckBox { color: #b0b0c8; font-size: 11px; }
-QScrollArea { border: none; }
-QStatusBar { background-color: #0d0d1a; color: #606080; font-size: 10px; }
-QScrollBar:vertical {
-    background-color: #0d0d1a;
-    width: 14px;
-    border: none;
-    margin: 0px;
-}
-QScrollBar::handle:vertical {
-    background-color: #2a2a4a;
-    border-radius: 4px;
-    min-height: 24px;
-}
-QScrollBar::handle:vertical:hover { background-color: #404060; }
-QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0px; }
-QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {
-    background-color: #0d0d1a;
-}
-"""
+_QSS = _panel.QSS
 
 
 # Artifact-corrector adapter classes
@@ -385,7 +312,7 @@ class RawPlot(QMainWindow):
 
     def _build_plot_widget(self) -> pg.GraphicsLayoutWidget:
         glw = pg.GraphicsLayoutWidget()
-        glw.setBackground("#0d0d1a")
+        glw.setBackground(_theme.BG)
 
         self._pi = glw.addPlot(row=0, col=0)
         self._pi.setMouseEnabled(x=False, y=False)
@@ -394,12 +321,12 @@ class RawPlot(QMainWindow):
         vb.setMenuEnabled(False)
         self._pi.showGrid(x=True, y=False, alpha=0.25)
 
-        for ax_name in ("left", "bottom"):
-            ax = self._pi.getAxis(ax_name)
-            ax.setPen(pg.mkPen("#303050"))
-            ax.setTextPen(pg.mkPen("#9090aa"))
-        self._pi.getAxis("left").setWidth(80)
-        self._pi.setLabel("bottom", "Time", units="s", color="#9090aa")
+        # The shared look; the traces keep their 1 px pens, as many channels
+        # drawn at a wider width cost frame time.
+        _theme.style_axes(self._pi, _theme.pixel_ratio(self))
+        # Room for the longest name, marked bad ("✕ ") included.
+        _theme.fit_left_axis(self._pi, [f"✕ {n}" for n in self._ch_names])
+        _theme.axis_label(self._pi, "bottom", "Time", units="s")
         self._pi.setXRange(0.0, self._time_window, padding=0.01)
         self._pi.setYRange(-0.5, self._n_shown - 0.5, padding=0)
 

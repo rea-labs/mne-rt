@@ -10,6 +10,30 @@ Version 1.4.0
 
 *unreleased*
 
+Enhancements
+^^^^^^^^^^^^
+
+- **The live viewers share one look.** :class:`~mne_rt.viz.RawPlot`,
+  :class:`~mne_rt.viz.EpochPlot` and :class:`~mne_rt.viz.NFPlot` take the
+  connectivity viewer's: left and bottom spines, brighter tick labels and axis
+  titles in the system font, and NF traces that keep their weight on a HiDPI
+  screen. NFPlot's axes read in the modality's units (``0.8``) rather than
+  with an SI factor (``800 (x0.001)``).
+  :class:`~mne_rt.viz.ButterflyPlot`, :class:`~mne_rt.viz.CompareEvoked` and
+  :class:`~mne_rt.viz.TFRPlot` take its axes too, in a row or column of
+  their own, so that every condition, channel or map is drawn the same size:
+  the last, carrying the axis, had come out smaller and its signal with it.
+  The butterfly plot gains a time axis, in ms as its controls, and
+  :class:`~mne_rt.viz.TopomapPlot` draws the head outline in a light colour,
+  black having vanished on the dark background.
+- The side panels of :class:`~mne_rt.viz.ButterflyPlot`,
+  :class:`~mne_rt.viz.CompareEvoked`, :class:`~mne_rt.viz.TFRPlot` and
+  :class:`~mne_rt.viz.TopoPlot` look like :class:`~mne_rt.viz.RawPlot`'s:
+  titled groups, the same buttons, lists and colours, from one shared
+  stylesheet, instead of each viewer's own. The README is shorter, with the
+  details in collapsible sections, and acknowledges the Fondation Campus
+  Biotech Geneva beside the SNSF.
+
 Bug fixes
 ^^^^^^^^^
 
