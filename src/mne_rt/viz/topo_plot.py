@@ -125,6 +125,8 @@ class TopoPlot(QMainWindow):
         Baseline interval — drawn as a shaded region.
     window_size : tuple of int, default (1440, 900)
         Initial window size in pixels.
+        With the default, the window reopens where it was last closed;
+        another size is used every time.
     verbose : bool or str or None
 
     .. versionadded:: 1.0.0
@@ -207,7 +209,8 @@ class TopoPlot(QMainWindow):
         self._norm_pos = sensor_positions(self.ch_names, info, montage)
 
         self.setWindowTitle("MNE-RT — Topo ERP")
-        fit_to_screen(self, *window_size)
+        # Reopens where it was last closed, unless given a size: that one, always.
+        fit_to_screen(self, *window_size, remember=tuple(window_size) == (1440, 900))
         self._apply_styles()
         self._build_ui()
 
@@ -657,6 +660,7 @@ class TopoPlot(QMainWindow):
         self,
         data: np.ndarray,
         conditions: list[str],
+        keep: Optional[np.ndarray] = None,
     ) -> None:
         """Redraw all channel plots with updated condition averages.
 
@@ -668,6 +672,11 @@ class TopoPlot(QMainWindow):
             All accepted epochs so far.
         conditions : list of str
             Condition label for each epoch; ``len(conditions) == data.shape[0]``.
+        keep : ndarray of bool, shape (n_epochs,) | None
+            The epochs to average, e.g. all but those marked bad (see
+            :meth:`mne_rt.RTEpochs.set_bad_epochs`). By default all.
+
+            .. versionadded:: 1.4.0
         """
         self._n_seen = len(conditions)
         self._last_epoch = data[-1].copy() if len(data) else None
@@ -678,7 +687,12 @@ class TopoPlot(QMainWindow):
             or not np.array_equal(data[self._n_reset - 1], self._reset_epoch)
         ):
             self._n_reset = 0
+        # By position in all the epochs, so a reset hides the same ones
+        # whichever are left out after it.
         data, conditions = data[self._n_reset :], list(conditions)[self._n_reset :]
+        if keep is not None:
+            keep = np.asarray(keep, dtype=bool)[self._n_reset :]
+            data, conditions = data[keep], [c for c, k in zip(conditions, keep) if k]
         n_total = len(conditions)
         for cond in self._conditions:
             mask = np.array([c == cond for c in conditions], dtype=bool)

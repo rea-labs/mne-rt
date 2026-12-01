@@ -137,6 +137,8 @@ class TFRPlot(QMainWindow):
         Unused at present; reserved for future layout features.
     window_size : tuple of int, default (1440, 900)
         Initial window size in pixels.
+        With the default, the window reopens where it was last closed;
+        another size is used every time.
     verbose : bool, str, or None
 
     .. versionadded:: 1.0.0
@@ -255,7 +257,8 @@ class TFRPlot(QMainWindow):
 
         # Build window
         self.setWindowTitle("MNE-RT — TFR Plot")
-        fit_to_screen(self, *window_size)
+        # Reopens where it was last closed, unless given a size: that one, always.
+        fit_to_screen(self, *window_size, remember=tuple(window_size) == (1440, 900))
         self._apply_styles()
         self._build_ui()
 
@@ -870,7 +873,9 @@ class TFRPlot(QMainWindow):
 
     # Threading
 
-    def update(self, data: np.ndarray, conditions: list[str]) -> None:
+    def update(
+        self, data: np.ndarray, conditions: list[str], keep: Optional[np.ndarray] = None
+    ) -> None:
         """Receive new epoch data and schedule a TFR recompute.
 
         Thread-safe.  If a computation is already running the new data is
@@ -883,7 +888,15 @@ class TFRPlot(QMainWindow):
             All accepted epochs accumulated so far.
         conditions : list of str
             Condition label for each epoch; ``len(conditions) == data.shape[0]``.
+        keep : ndarray of bool, shape (n_epochs,) | None
+            The epochs to average, e.g. all but those marked bad (see
+            :meth:`mne_rt.RTEpochs.set_bad_epochs`). By default all.
+
+            .. versionadded:: 1.4.0
         """
+        if keep is not None:  # all but the epochs left out, e.g. marked bad
+            keep = np.asarray(keep, dtype=bool)
+            data, conditions = data[keep], [c for c, k in zip(conditions, keep) if k]
         with self._compute_lock:
             self._latest_data = data.copy()
             self._latest_conds = list(conditions)

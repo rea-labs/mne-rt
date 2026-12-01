@@ -33,6 +33,24 @@ Enhancements
   stylesheet, instead of each viewer's own. The README is shorter, with the
   details in collapsible sections, and acknowledges the Fondation Campus
   Biotech Geneva beside the SNSF.
+- The viewers reopen where they were last closed, at the size they had then,
+  on the same screen if it is still attached. A session's windows come back
+  as you left them when the same combination opens again; a new combination
+  is tiled afresh. A viewer given its own ``window_size`` opens at that size
+  every time. :func:`mne_rt.viz.forget_window_positions` forgets them all.
+- **Bad epochs are left out.** An epoch marked bad in
+  :class:`~mne_rt.viz.EpochPlot` (a click on its span) used to stay in the
+  data: now :meth:`mne_rt.RTEpochs.set_bad_epochs` takes the marks, and they
+  are left out of :meth:`~mne_rt.RTEpochs.get_evoked`, the ERP viewers'
+  averages and the new :meth:`~mne_rt.RTEpochs.get_trials`, and dropped from
+  :meth:`~mne_rt.RTEpochs.get_epochs` with the reason ``"USER"``, as
+  :meth:`mne.Epochs.plot` drops them. EpochPlot announces each change
+  (:attr:`~mne_rt.viz.EpochPlot.bad_epochs_changed`), can undo it (a button,
+  or Ctrl+Z / ⌘Z), and keeps the marks when its display is cleared. In
+  ``mne-rt demo-erp`` and ``mne-rt run``'s epoch windows, a click redraws the
+  butterfly, comparison, TFR and sensor-grid averages without the epoch
+  within a tenth of a second. Their ``update()`` takes a ``keep`` mask of
+  the epochs to average.
 
 Bug fixes
 ^^^^^^^^^
