@@ -87,7 +87,7 @@ from mne_rt.viz._pacing import LoadShedder
 
 # Package root — resolves correctly both in editable installs and installed wheels
 _PKG_DIR = Path(__file__).resolve().parent
-_REPO_ROOT = _PKG_DIR.parent.parent  # src/ant → src → repo root
+_REPO_ROOT = _PKG_DIR.parent.parent  # src/mne_rt → src → repo root
 # The modalities whose value comes from connection pairs (show_connectivity).
 _CONNECTIVITY_MODALITIES = frozenset(
     {
@@ -154,6 +154,23 @@ def _wait_until_visible(name: str, source_id: str, timeout: float) -> None:
     logger.debug("Stream %r not visible after %.1f s; connecting anyway.", name, timeout)
 
 
+def _combiner_parts(combiner, values: dict, mods: list) -> Optional[list]:
+    """``combiner.contributions(values)`` as one part per modality, in order,
+    or ``None``: what NFPlot draws under the combined trace. A part no
+    modality has (an intercept) is left to NFPlot, as the trace's remainder."""
+    contributions = getattr(combiner, "contributions", None)
+    if contributions is None:  # a combiner not derived from FeatureCombiner
+        return None
+    try:
+        parts = contributions(values)
+        if parts is None:
+            return None
+        return [float(parts.get(m, 0.0)) for m in mods]
+    except Exception:  # user code: the feedback must go on without the parts
+        logger.debug("%s.contributions() failed.", type(combiner).__name__, exc_info=True)
+        return None
+
+
 def _session_timing(stream) -> tuple:
     """The ``(now, sleep)`` a session on ``stream`` runs on.
 
@@ -165,8 +182,8 @@ def _session_timing(stream) -> tuple:
     return local_clock, time.sleep
 
 
-# Name of the stream the mock player publishes; its annotations stream is
-# "<name>-annotations", with the same source_id.
+# Start of the name of the stream a mock player publishes; its annotations
+# stream is "<name>-annotations", with the same source_id.
 _MOCK_STREAM_NAME = "MNE-RT-mock"
 
 #: dsi2lsl inputs that are not scalp EEG: trigger, auxiliary and ear-reference channels.
@@ -854,7 +871,7 @@ class RTStream(ModalityMixin):
 
     See Also
     --------
-    ant.modalities.ModalityMixin : All supported NF feature methods.
+    mne_rt.modalities.ModalityMixin : All supported NF feature methods.
     mne_rt.viz.NFPlot : Scrolling real-time NF signal display.
     mne_rt.viz.RawPlot : Scrolling raw M/EEG channel viewer (bad-channel / bad-segment marking).
     mne_rt.viz.EpochPlot : Scrolling raw viewer with trigger/epoch overlays.
@@ -1180,18 +1197,29 @@ class RTStream(ModalityMixin):
         if self.montage is not None and Path(str(self.montage)).is_file():
             self.montage = read_dig_captrak(self.montage)
 
+        if mock_lsl and (stream_name is not None or stream_source_id is not None):
+            raise ValueError(
+                "stream_name and stream_source_id choose a live stream; with mock_lsl=True "
+                "the mock player's own stream is used, which has a name of its own."
+            )
         self.source_id = uuid.uuid4().hex
+        # Its own name, not only its own source_id: mne-lsl looks a stream up by
+        # each property in turn and stops at the first stream that has it, so
+        # another mock session's stream (same name) and this player's own
+        # annotations (same source_id) could each answer first and be dropped,
+        # leaving none found: two mock sessions at once, as parallel tests run.
+        mock_name = f"{_MOCK_STREAM_NAME}-{self.source_id[:8]}"
         if mock_lsl:
             self._mock_player = Player(
                 fname,
                 chunk_size=chunk_size,
                 n_repeat=n_repeat,
-                name=_MOCK_STREAM_NAME,
+                name=mock_name,
                 source_id=self.source_id,
             )
             self._mock_player.start()
             try:
-                _wait_until_visible(_MOCK_STREAM_NAME, self.source_id, timeout=3.0)
+                _wait_until_visible(mock_name, self.source_id, timeout=3.0)
             except BaseException:  # not left publishing on the network
                 self._stop_mock_player()
                 raise
@@ -1204,7 +1232,7 @@ class RTStream(ModalityMixin):
             # By name too: the player publishes the recording's annotations as
             # a second stream with the same source_id, and matching the source_id
             # alone connected to either one at random.
-            stream = Stream(bufsize=self.bufsize, name=_MOCK_STREAM_NAME, source_id=self.source_id)
+            stream = Stream(bufsize=self.bufsize, name=mock_name, source_id=self.source_id)
         else:
             # A live device with no identifier given: the one signal stream on
             # the network. Matching self.source_id here, as before, could only
@@ -2461,6 +2489,8 @@ class RTStream(ModalityMixin):
                 sfreq=30.0,  # pump timer rate drives display at 30 fps
                 time_window=time_window,
                 display_smoothing=display_smoothing,
+                # Its row shows each modality's part of it (contributions()).
+                combined=combined_name if combiner is not None else None,
             )
             nf_plot.show()
 
@@ -3028,13 +3058,15 @@ class RTStream(ModalityMixin):
                             conn_queue.put_nowait(_conn_snap)
                         except _queue.Full:
                             pass  # the viewer is behind: this window is not shown
+                    _parts = None  # each modality's part of the combined value, for NFPlot
                     if combiner is not None:
                         # Hold at 0.0 until every feature is normalised, as ZScoredNormCombiner
                         # does: combining during warmup would mix native units.
                         _warm = not zscore_normalize or all(_z_n[m] >= zscore_warmup for m in mods)
                         if _warm:
+                            _snap = {m: nf_data[m][-1] for m in mods}
                             try:
-                                _mixed = float(combiner.combine({m: nf_data[m][-1] for m in mods}))
+                                _mixed = float(combiner.combine(_snap))
                             except Exception:
                                 # User-supplied code; a raise here would skip
                                 # done_event.set() below and hang the Qt loop.
@@ -3043,8 +3075,11 @@ class RTStream(ModalityMixin):
                                     type(combiner).__name__,
                                 )
                                 _mixed = 0.0
+                                _snap = None  # no parts of a value not computed
                         else:
                             _mixed = 0.0
+                        if _warm and _snap is not None and nf_plot is not None:
+                            _parts = _combiner_parts(combiner, _snap, mods)
                         nf_data[combined_name].append(_mixed)
                         if _warm and _in_gate and combined_name in _proto_map:
                             _crossed, _mag = _proto_map[combined_name].evaluate(_mixed)
@@ -3061,8 +3096,13 @@ class RTStream(ModalityMixin):
                         for m in _display_mods
                     ]
                     _rewards = [_crossed_map.get(m) for m in _display_mods]
+                    # The parts ride with the values, ramped with them by the pump
+                    # and split off there; _vals itself goes to OSC and LSL as is.
+                    _queued = _vals
+                    if combiner is not None:
+                        _queued = _vals + (_parts or [float("nan")] * len(mods))
                     try:
-                        nf_queue.put_nowait((_vals, _threshs, _rewards))
+                        nf_queue.put_nowait((_queued, _threshs, _rewards))
                     except _queue.Full:
                         pass
 
@@ -3174,7 +3214,13 @@ class RTStream(ModalityMixin):
                         ]
                     else:
                         vals = _interp[1]
-                    nf_plot.push(vals, thresholds=_latest_threshs, rewards=_latest_rewards)
+                    n_disp = len(_display_mods)
+                    nf_plot.push(
+                        vals[:n_disp],
+                        thresholds=_latest_threshs,
+                        rewards=_latest_rewards,
+                        parts=vals[n_disp:] if len(vals) > n_disp else None,
+                    )
 
                 if done_event.is_set():
                     signal_timer.stop()
@@ -3916,8 +3962,8 @@ class RTStream(ModalityMixin):
         ----------
         n_channels : int
             Number of EEG/MEG channels.  Must match the channel count
-            of the data passed to each subsequent :meth:`~ant.tools.ORICA.partial_fit`
-            or :meth:`~ant.tools.ORICA.fit_transform` call.
+            of the data passed to each subsequent :meth:`~mne_rt.tools.ORICA.partial_fit`
+            or :meth:`~mne_rt.tools.ORICA.fit_transform` call.
         learning_rate : float, default 0.1
             Step size for the online natural-gradient update of the
             unmixing matrix W.  Larger values adapt faster but may
@@ -3951,7 +3997,7 @@ class RTStream(ModalityMixin):
 
         See Also
         --------
-        ant.tools.ORICA : The underlying ORICA implementation.
+        mne_rt.tools.ORICA : The underlying ORICA implementation.
         RTStream.get_blink_template : Compute a blink spatial template
             to guide component identification.
 
@@ -4213,7 +4259,7 @@ class RTStream(ModalityMixin):
 
         See Also
         --------
-        ant.tools.ASRDenoiser : The underlying ASR implementation.
+        mne_rt.tools.ASRDenoiser : The underlying ASR implementation.
         RTStream.record_baseline : Records and stores the baseline segment.
 
         References

@@ -150,7 +150,7 @@ space.  You select one or more per session:
 .. raw:: html
 
    <div style="overflow-x:auto; margin:12px 0 20px 0;">
-   <table style="border-collapse:collapse; width:100%;
+   <table class="doc-table" style="border-collapse:collapse; width:100%;
           font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif; font-size:13px;">
    <thead>
      <tr>
@@ -258,6 +258,11 @@ Example — blend alpha power and interhemispheric laterality::
     # Call once per window inside your analysis loop:
     mixed = combiner.combine({"sensor_power": 1.5, "laterality": 0.3})
 
+Passed to :meth:`~mne_rt.RTStream.record_main` as ``combiner=``, the combined
+value gets its own row in the NF window, with each modality's part of it
+behind the trace (:meth:`~mne_rt.combiners.FeatureCombiner.contributions`), so
+that you can see which feature drives the feedback.
+
 Analysis Window
 ~~~~~~~~~~~~~~~
 
@@ -269,7 +274,7 @@ at the cost of update frequency.
 .. raw:: html
 
    <div style="overflow-x:auto; margin:12px 0 20px 0;">
-   <table style="border-collapse:collapse; font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif; font-size:13px;">
+   <table class="doc-table" style="border-collapse:collapse; font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif; font-size:13px;">
    <thead>
      <tr>
        <th style="background:#334155;color:white;padding:6px 14px;">Window size</th>
@@ -482,7 +487,7 @@ Choosing a Modality and Protocol
 .. raw:: html
 
    <div style="overflow-x:auto; margin:12px 0 20px 0;">
-   <table style="border-collapse:collapse; width:100%;
+   <table class="doc-table" style="border-collapse:collapse; width:100%;
           font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif; font-size:13px;">
    <thead>
      <tr>
