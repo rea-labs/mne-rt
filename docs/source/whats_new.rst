@@ -13,6 +13,16 @@ Version 1.4.0
 Enhancements
 ^^^^^^^^^^^^
 
+- :class:`~mne_rt.viz.BrainPlot` and :class:`~mne_rt.viz.EvokedBrainPlot` have
+  an Unfold slider, under Surface: from the folded cortex (pial, or white once
+  chosen) to the inflated one and on to a flat map, through every stage
+  between, so that what is seen inflated or flat can be found in the folds.
+  Towards the flat map the view turns to face it, and turns back below
+  inflated. ``"flat"`` is also a surface of its own, in the menu, on the ``f``
+  key, and for ``--surf`` and ``brain_surf``; it needs fsaverage's flat patches,
+  which MNE's fsaverage and the sample dataset's have.
+  :meth:`~mne_rt.viz.BrainPlot.set_unfold` sets the slider from code. A surface
+  switch moves the cortex rather than drawing it again.
 - **The live viewers share one look.** :class:`~mne_rt.viz.RawPlot`,
   :class:`~mne_rt.viz.EpochPlot` and :class:`~mne_rt.viz.NFPlot` take the
   connectivity viewer's: left and bottom spines, brighter tick labels and axis
@@ -61,6 +71,17 @@ Enhancements
   linear :class:`~mne_rt.combiners.LearnedCombiner` (with its intercept, in
   grey); none for :class:`~mne_rt.combiners.GeometricMeanCombiner`, whose
   output is a product, not a sum.
+- **Each condition's evoked response on the brain.**
+  :class:`~mne_rt.viz.EvokedBrainPlot` is :class:`~mne_rt.viz.BrainPlot` for
+  :class:`~mne_rt.RTEpochs`: each condition's average, through an inverse
+  operator, exactly as :func:`mne.minimum_norm.apply_inverse` would take it,
+  drawn on fsaverage at the time of the epoch chosen with a slider, played
+  through, or at the condition's peak. A parcel clicked shows its course over
+  the epoch, for the condition shown or for all of them; epochs marked bad are
+  left out, as in the other epoch viewers. The inverse becomes one matrix when
+  the window opens, morphed to fsaverage from another subject, so a new epoch
+  costs milliseconds. ``mne-rt demo-erp --brain`` opens it on the sample
+  subject. BrainPlot takes a ``threshold``.
 - **Parcels and their time courses on the brain.**
   :class:`~mne_rt.viz.BrainPlot` draws an atlas's borders (Desikan-Killiany or
   Destrieux) as MNE's :meth:`Brain.add_annotation <mne.viz.Brain.add_annotation>`
@@ -83,6 +104,13 @@ Enhancements
 Bug fixes
 ^^^^^^^^^
 
+- ``mne-rt run --surf`` was ignored: the brain view always opened on the
+  inflated surface. ``--surf flat`` without flat patches is refused before the
+  session starts, not once the brain view opens after the baseline.
+- :class:`~mne_rt.viz.ConnectivityPlot` draws its circle of ROIs with
+  MNE-Connectivity 1.0, which renamed ``plot_connectivity_circle`` to
+  ``plot_circle_connectivity`` and made it take a
+  :class:`~mne_connectivity.Connectivity`; with an earlier version, as before.
 - A viewer opened before any ``QApplication`` existed, such as
   :class:`~mne_rt.viz.BrainPlot` on its own, raised ``AttributeError`` while
   sizing its window, as there was no screen to measure yet. It now keeps its
@@ -115,6 +143,8 @@ Bug fixes
 API changes
 ^^^^^^^^^^^
 
+- :attr:`BrainPlot.surf <mne_rt.viz.BrainPlot.surf>` is ``None`` while the
+  cortex is part unfolded (see :meth:`~mne_rt.viz.BrainPlot.set_unfold`).
 - MNE-RT logs through the ``"mne_rt"`` logger, with the prefix ``[mne-rt]``:
   ``"ant"`` and ``[ANT]`` were left from the package's former name. Code that
   configured ``logging.getLogger("ant")`` should use ``"mne_rt"``. The BIDS

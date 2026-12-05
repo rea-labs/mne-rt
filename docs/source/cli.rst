@@ -49,7 +49,7 @@ Print the installed MNE-RT version and all key dependency versions.
 
 Launch a full demo real-time session from simulated EEG (no amplifier needed).
 The real-time scalp topomap (δ/θ/α/β/γ) is shown by default.  The 3-D brain
-display is enabled automatically when a FreeSurfer ``fsaverage5`` directory
+display is enabled automatically when a FreeSurfer ``fsaverage`` directory
 is found (via ``FREESURFER_HOME`` or ``--subjects-fs-dir``).
 
 .. code-block:: console
@@ -97,7 +97,7 @@ Options:
        or ``SUBJECTS_DIR`` if not given)
    * - ``--surf``
      - inflated
-     - Brain surface geometry (``inflated``, ``pial``, or ``white``)
+     - Brain surface geometry (``inflated``, ``pial``, ``white``, ``sphere`` or ``flat``)
    * - ``--smoothing``
      - 0.25
      - EMA smoothing factor applied to each feature value (``1.0`` = no smoothing,
@@ -157,6 +157,7 @@ Downloads the MNE sample dataset on first run (~1.5 GB).
     $ mne-rt demo-erp --n-trials 50            # stop after 50 trials
     $ mne-rt demo-erp --no-tfr                 # skip the TFR heatmap
     $ mne-rt demo-erp --no-compare --no-tfr    # TopoPlot + ButterflyPlot only
+    $ mne-rt demo-erp --brain                  # and each condition on the cortex
 
 Options:
 
@@ -182,6 +183,12 @@ Options:
    * - ``--no-tfr``
      - —
      - Disable the :class:`~mne_rt.viz.TFRPlot` (Morlet wavelet heatmaps)
+   * - ``--brain``
+     - off
+     - Also open :class:`~mne_rt.viz.EvokedBrainPlot`: each condition's
+       evoked response on the cortex, through the sample subject's EEG inverse
+       operator, morphed to the sample dataset's fsaverage: nothing more to
+       download. Needs the ``viz`` extra (PyVista)
 
 ``mne-rt demo-decode``
 -----------------------
@@ -423,7 +430,7 @@ Options (inherits all ``baseline`` flags above, plus):
        ``--event-id left=1 right=2``
    * - ``--surf``
      - inflated
-     - Brain surface geometry
+     - Brain surface geometry (``inflated``, ``pial``, ``white``, ``sphere`` or ``flat``)
    * - ``--osc-host``
      - —
      - Enable OSC output; target hostname (e.g. ``127.0.0.1``)

@@ -72,6 +72,8 @@ def _epoch_feeder(rt, epoch_w, erp_windows, n_pre: int):
             w.update(data, conds, keep=keep)
 
     owner = epoch_w if epoch_w is not None else (erp_windows[0] if erp_windows else None)
+    # EvokedBrainPlot is no widget: its window is its plotter's.
+    owner = getattr(getattr(owner, "plotter", None), "app_window", owner)
     if owner is not None and erp_windows:
         timer = QTimer(owner)  # stops with the window
         timer.setInterval(100)
@@ -210,13 +212,13 @@ def _add_demo_parser(sub):
         "--subjects-fs-dir",
         metavar="DIR",
         help=(
-            "FreeSurfer subjects directory (must contain fsaverage5).  "
+            "FreeSurfer subjects directory; its fsaverage is drawn.  "
             "Auto-detected from FREESURFER_HOME/subjects if not given."
         ),
     )
     p.add_argument(
         "--surf",
-        choices=["inflated", "pial", "white", "sphere"],
+        choices=["inflated", "pial", "white", "sphere", "flat"],
         default="inflated",
         help="Cortical surface geometry for brain display (default: inflated).",
     )
@@ -351,6 +353,15 @@ def _add_demo_erp_parser(sub):
         "--no-tfr",
         action="store_true",
         help="Disable the TFRPlot (Morlet wavelet time-frequency heatmaps).",
+    )
+    p.add_argument(
+        "--brain",
+        action="store_true",
+        help=(
+            "Also open EvokedBrainPlot: each condition's evoked response on the "
+            "cortex, through the sample subject's EEG inverse operator "
+            "(needs the viz extra)."
+        ),
     )
     return p
 
@@ -639,7 +650,7 @@ def _add_run_parser(sub):
     )
     p.add_argument(
         "--surf",
-        choices=["inflated", "pial", "white", "sphere"],
+        choices=["inflated", "pial", "white", "sphere", "flat"],
         default="inflated",
         help="Brain surface geometry (default: inflated).",
     )
@@ -915,7 +926,7 @@ def _cmd_demo(args) -> None:
             if _root.is_dir():
                 _candidates += sorted(_root.glob("*/subjects"), key=_version, reverse=True)
         for _d in _candidates:
-            if _d.is_dir() and (_d / "fsaverage5").is_dir():
+            if (_d / "fsaverage" / "surf").is_dir():  # what BrainPlot draws
                 subjects_fs_dir = str(_d)
                 break
 
@@ -924,6 +935,7 @@ def _cmd_demo(args) -> None:
     do_save = not getattr(args, "no_save", True)
     if show_brain:
         print(f"Brain activation: using {subjects_fs_dir}")
+    _check_flat_surf(getattr(args, "surf", "inflated"), subjects_fs_dir, show_brain)
 
     protocol = _build_protocol_from_args(args)
 
@@ -951,7 +963,7 @@ def _cmd_demo(args) -> None:
         show_raw_signal=not args.no_raw,
         show_topo=show_topo,
         show_brain_activation=show_brain,
-        brain_surf=getattr(args, "surf", "pial"),
+        brain_surf=getattr(args, "surf", "inflated"),
         save_raw=do_save,
         protocol=protocol,
         verbose=args.verbose,
@@ -1013,10 +1025,23 @@ def _cmd_demo_erp(args) -> None:
     show_butterfly = not args.no_butterfly
     show_compare = not args.no_compare
     show_tfr = not args.no_tfr
+    show_brain = getattr(args, "brain", False)
 
-    if not any([show_epoch_plot, show_topo, show_butterfly, show_compare, show_tfr]):
+    if not any([show_epoch_plot, show_topo, show_butterfly, show_compare, show_tfr, show_brain]):
         print("All plots disabled - nothing to show.  Remove --no-* flags to enable plots.")
         return
+
+    inv = None
+    if show_brain:  # before the stream starts
+        from mne_rt.viz import brain_plot
+
+        if not (brain_plot._pyvista_available and brain_plot._pyvistaqt_available):
+            print("--brain needs PyVista:  pip install 'mne-rt[viz]'")
+            return
+        print("  Brain view: the sample subject's EEG inverse ...")
+        inv = mne.minimum_norm.read_inverse_operator(
+            data_path / "MEG" / "sample" / "sample_audvis-eeg-oct-6-eeg-inv.fif", verbose=False
+        )
 
     print("\n-- Connecting RTEpochs ----------------------------------------------")
     from mne_rt import RTEpochs
@@ -1074,13 +1099,24 @@ def _cmd_demo_erp(args) -> None:
     tfr_w = TFRPlot(**common_kw) if show_tfr else None
 
     _show_epoch_windows(epoch_w, topo_w, butt_w, comp_w, tfr_w)
+    brain_w = None
+    if inv is not None:
+        from mne_rt.viz.evoked_brain_plot import EvokedBrainPlot
+
+        try:  # the inverse for the stream's channels, morphed from the sample subject
+            # The sample dataset's subjects hold fsaverage too: drawn from there,
+            # nothing more is downloaded.
+            brain_w = EvokedBrainPlot(inv, subjects_fs_dir=data_path / "subjects", **common_kw)
+        except Exception:
+            rt.disconnect()
+            raise
     app.processEvents()
 
     # Number of samples before the trigger within each epoch
     n_pre = int(round(abs(tmin) * sfreq))
 
     update_times: list[float] = []
-    feed = _epoch_feeder(rt, epoch_w, (topo_w, butt_w, comp_w, tfr_w), n_pre)
+    feed = _epoch_feeder(rt, epoch_w, (topo_w, butt_w, comp_w, tfr_w, brain_w), n_pre)
 
     def on_trial(n_accepted: int, data, event_code: int, condition: str) -> None:
         t0 = time.perf_counter()
@@ -1103,6 +1139,8 @@ def _cmd_demo_erp(args) -> None:
     threading.Thread(target=_collect, daemon=True).start()
 
     all_windows = [w for w in (epoch_w, topo_w, butt_w, comp_w, tfr_w) if w is not None]
+    if brain_w is not None:
+        all_windows.append(brain_w.plotter.app_window)
     sentinel = all_windows[0] if all_windows else None
     while not done.is_set():
         app.processEvents()
@@ -1272,6 +1310,20 @@ def _cmd_baseline(args) -> None:
     print(f"Baseline complete.  Data saved to: {nf.subject_dir}")
 
 
+def _check_flat_surf(surf: str, subjects_fs_dir, show_brain: bool) -> None:
+    """Refuse ``--surf flat`` without flat patches before the session starts."""
+    if not show_brain or surf != "flat":
+        return
+    from mne_rt.tools.tools import _has_flat_patch
+
+    if not _has_flat_patch(subjects_fs_dir):
+        where = subjects_fs_dir or "MNE's fsaverage"
+        raise SystemExit(
+            f"--surf flat: the fsaverage in {where} has no flat patches "
+            "(lh.cortex.patch.flat, rh.cortex.patch.flat); choose another surface."
+        )
+
+
 def _cmd_run(args) -> None:
     """Run a real-time M/EEG session."""
     import sys
@@ -1303,6 +1355,7 @@ def _cmd_run(args) -> None:
         _sys.exit(1)
 
     artifact_correction = args.artifact_correction or False
+    _check_flat_surf(args.surf, getattr(args, "subjects_fs_dir", None), args.brain)
 
     nf = RTStream(
         subject_id=args.subject,
@@ -1450,6 +1503,7 @@ def _cmd_run(args) -> None:
             show_raw_signal=not args.no_raw,
             show_topo=args.topomap,
             show_brain_activation=args.brain,
+            brain_surf=args.surf,
             show_connectivity=args.connectivity,
             osc_sender=osc_sender,
             lsl_sender=lsl_sender,

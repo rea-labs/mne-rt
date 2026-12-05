@@ -93,6 +93,13 @@ def test_demo_decode_custom(parser):
     assert args.no_save is True
 
 
+@pytest.mark.parametrize("argv, brain", [([], False), (["--brain"], True)])
+def test_demo_erp_brain_is_opt_in(parser, argv, brain):
+    """EvokedBrainPlot needs pyvista, which the other epoch viewers do not."""
+    args = parser.parse_args(["demo-erp", *argv])
+    assert args.brain is brain
+
+
 @pytest.mark.parametrize("command", list(_SESSION))
 def test_protocol_defaults(parser, command):
     args = parser.parse_args(_SESSION[command])
@@ -315,9 +322,33 @@ def test_build_protocol_from_args_zscore_min_std_alone_infers_protocol(parser, c
 
 
 def test_surf_choices(parser):
-    for surf in ("inflated", "pial", "white", "sphere"):
+    for surf in ("inflated", "pial", "white", "sphere", "flat"):
         args = parser.parse_args(["demo", "--surf", surf])
         assert args.surf == surf
+    assert parser.parse_args(_SESSION["run"] + ["--surf", "flat"]).surf == "flat"
+
+
+@pytest.mark.parametrize(
+    "surf, show_brain, has_flat, refused",
+    [
+        ("flat", True, False, True),
+        ("flat", True, True, False),
+        ("flat", False, False, False),
+        ("pial", True, False, False),
+    ],
+)
+def test_surf_flat_without_flat_patches_is_refused_up_front(
+    monkeypatch, surf, show_brain, has_flat, refused
+):
+    from mne_rt import cli
+    from mne_rt.tools import tools
+
+    monkeypatch.setattr(tools, "_has_flat_patch", lambda *args: has_flat)
+    if refused:
+        with pytest.raises(SystemExit, match="no flat patches"):
+            cli._check_flat_surf(surf, "/subjects", show_brain)
+    else:
+        cli._check_flat_surf(surf, "/subjects", show_brain)
 
 
 def test_epoch_windows_are_shown_then_tiled(monkeypatch):
