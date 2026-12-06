@@ -390,14 +390,14 @@ def test_connect_to_array_decode_modality_end_to_end(tmp_path, array_info):
         nf.save()
 
 
-def _run_with_combiner(tmp_path, array_info, combiner, **kwargs):
+def _run_with_combiner(tmp_path, array_info, combiner, duration=2.0, **kwargs):
     """Run a short two-modality session and return the session object."""
     nf = _make_rt_stream(tmp_path, montage="easycap-M1")
     data = _make_array_data(array_info, duration=20.0)
     nf.connect_to_array(data, array_info, n_repeat=np.inf)
     try:
         nf.record_main(
-            duration=2.0,
+            duration=duration,
             winsize=1.0,
             modality=["sensor_power", "hjorth"],
             combiner=combiner,
@@ -435,7 +435,9 @@ def test_nfplot_gets_each_modality_s_part_of_the_combined_value(tmp_path, array_
         real_push(self, vals, *a, parts=parts, **k)
 
     monkeypatch.setattr(viz.NFPlot, "push", _push)
-    _run_with_combiner(tmp_path, array_info, combiner, show_nf_signal=True)
+    # Long enough for windows past the z-score warm-up on a slow runner, where
+    # two seconds sometimes gave none.
+    _run_with_combiner(tmp_path, array_info, combiner, duration=5.0, show_nf_signal=True)
 
     assert computed  # once warmed up, every window
     for mixed, parts in computed:
@@ -1091,6 +1093,58 @@ def test_record_main_tiles_its_windows_nf_first(tmp_path, monkeypatch):
 
 def test_record_main_can_leave_the_windows_where_they_open(tmp_path, monkeypatch):
     assert _tiled_session(tmp_path, monkeypatch, arrange_windows=False) == []
+
+
+def _track_viewers(monkeypatch):
+    """Weak references to every NFPlot and RawPlot a session makes."""
+    import weakref
+
+    made = []
+    for cls in (viz.NFPlot, viz.RawPlot):
+
+        def _init(self, *a, _real=cls.__init__, **k):
+            made.append(weakref.ref(self))
+            _real(self, *a, **k)
+
+        monkeypatch.setattr(cls, "__init__", _init)
+    return made
+
+
+def test_a_session_s_windows_are_freed_when_it_returns(tmp_path, monkeypatch):
+    # Left to the cyclic collector, they were freed whenever it ran: inside a
+    # later session's event loop, or on another thread (segfaults on CI).
+    made = _track_viewers(monkeypatch)
+    assert _tiled_session(tmp_path, monkeypatch, arrange_windows=False) == []
+    assert len(made) == 2 and [ref() for ref in made] == [None, None]
+
+
+def test_a_session_s_windows_are_freed_when_saving_it_fails(tmp_path, monkeypatch):
+    # The exception's traceback holds record_main's frame, and so its windows.
+    from mne_rt import RTStream
+
+    made = _track_viewers(monkeypatch)
+
+    def _save(self, *a, **k):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(RTStream, "save", _save)
+    with pytest.raises(OSError, match="disk full"):
+        _tiled_session(tmp_path, monkeypatch, arrange_windows=False)
+    assert len(made) == 2 and [ref() for ref in made] == [None, None]
+
+
+def test_without_qt_a_session_keeps_its_own_error(tmp_path, monkeypatch):
+    from mne_rt import rt_stream
+
+    def _no_qt(what):
+        raise ImportError("install a Qt binding")
+
+    freed = []
+    monkeypatch.setattr(viz, "require_qt", _no_qt)
+    monkeypatch.setattr(rt_stream, "_free_closed_windows", lambda: freed.append(True))
+    with pytest.raises(ImportError, match="install a Qt binding"):
+        _tiled_session(tmp_path, monkeypatch, arrange_windows=False)
+    assert freed == []  # no window was opened: nothing to free, and no Qt to import
 
 
 def _conn_session(tmp_path, monkeypatch, modality):

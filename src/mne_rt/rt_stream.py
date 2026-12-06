@@ -24,6 +24,8 @@ RTStream
 from __future__ import annotations
 
 import datetime
+import functools
+import gc
 import json
 import math
 import queue as _queue
@@ -133,6 +135,54 @@ def _clock() -> float:
 def _sleep(seconds: float) -> None:
     """Sleep ``seconds`` on the in-memory streams' clock."""
     time.sleep(seconds / _SPEED)
+
+
+def _frees_its_windows(func):
+    """Free the windows a session opened as soon as it returns.
+
+    Closed, they stay alive in reference cycles until the cyclic garbage
+    collector runs, at a moment of its choosing: inside a later session's
+    event loop, or on the stream's own thread, where freeing a Qt widget
+    crashes (segfaults in ``app.exec()`` on CI). Collected here, they are
+    freed on the main thread, outside any event loop.
+    """
+
+    @functools.wraps(func)
+    def wrapper(self, *args, **kwargs):
+        self._opened_windows = False
+        try:
+            return func(self, *args, **kwargs)
+        except BaseException as exc:
+            if self._opened_windows:
+                # Its traceback holds record_main's frame, and so the windows:
+                # cleared, they can be collected below.
+                tb = exc.__traceback__
+                while tb is not None:
+                    if tb.tb_frame.f_code is func.__code__:
+                        tb.tb_frame.clear()
+                        break
+                    tb = tb.tb_next
+            raise
+        finally:
+            if self._opened_windows and threading.current_thread() is threading.main_thread():
+                _free_closed_windows()
+            self._opened_windows = False
+
+    return wrapper
+
+
+def _free_closed_windows() -> None:
+    """Collect closed windows, and run the deletions Qt deferred."""
+    from qtpy.QtCore import QCoreApplication, QEvent
+
+    t0 = time.perf_counter()
+    gc.collect()
+    if QCoreApplication.instance() is not None:
+        # Outside an event loop, processEvents() leaves deferred deletions queued
+        # for the next one: a later session's.
+        QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+        QCoreApplication.processEvents()
+    logger.debug("Freed the session's windows in %.0f ms.", (time.perf_counter() - t0) * 1e3)
 
 
 def _wait_until_visible(name: str, source_id: str, timeout: float) -> None:
@@ -1752,6 +1802,7 @@ class RTStream(ModalityMixin):
         self.decoder = decoder
 
     @verbose
+    @_frees_its_windows
     def record_main(
         self,
         duration: float,
@@ -2238,6 +2289,7 @@ class RTStream(ModalityMixin):
         # Snapshot the marker high-water mark here, before the slow setup below,
         # not when the thread starts: markers arriving during setup are this run's.
         _marker_start_hwm = 0.0
+        _marker_start_n = 0  # markers at that timestamp, so the first poll skips them
         _marker_start_condition: Optional[str] = None
         if getattr(self, "marker_stream", None) is not None:
             try:
@@ -2249,6 +2301,7 @@ class RTStream(ModalityMixin):
                     if _t_m <= 0.0:
                         continue
                     if _t_m >= _marker_start_hwm:
+                        _marker_start_n = _marker_start_n + 1 if _t_m == _marker_start_hwm else 1
                         _marker_start_hwm = _t_m
                         _code = int(round(float(_m_data[_m_ch, _i])))
                         # Carried forward as the starting condition, so a
@@ -2484,6 +2537,7 @@ class RTStream(ModalityMixin):
             from mne_rt import viz
 
             viz.require_qt("record_main's windows")
+            self._opened_windows = True
             from pyqtgraph.Qt import QtWidgets
 
             app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
@@ -2621,7 +2675,7 @@ class RTStream(ModalityMixin):
         _marker_hwm = [0.0]  # timestamp high-water mark; 0.0 also skips zero-fill
         _marker_hwm_n = [0]  # samples already consumed *at* the mark
         _marker_warned = [False, False, False]  # poll failed, overflow, >1 per window
-        _prev_win_end = [0.0]  # so each marker is attributed to exactly one window
+        _n_counted = [0]  # markers in `_markers` already counted, each in one window
         _n_gated = [0]
         _win_conditions: list[Optional[str]] = []
         _win_marker_counts: list[int] = []
@@ -2684,6 +2738,7 @@ class RTStream(ModalityMixin):
         # Seeded with the mark taken before setup, not drained: a marker arriving
         # during setup belongs to this run.
         _marker_hwm[0] = float(_marker_start_hwm)
+        _marker_hwm_n[0] = _marker_start_n
         _marker_latch[0] = _marker_start_condition
 
         _win_onsets: list[float] = []  # absolute, LSL clock
@@ -2976,21 +3031,26 @@ class RTStream(ModalityMixin):
                                 break
                     else:
                         _condition = _marker_latch[0]
-                    # Over (previous end, this end]: windows overlap, so each marker counts once.
-                    # `_t_end`, as `_onset + _win_dur` overshoots by a sample.
+                    # Each marker counts once, in the first window ending at or after it: one
+                    # read after its own window ended counts in this one, where it also
+                    # sets the condition. `_markers` is in time order.
+                    _n_win_markers = _n_in_span = 0
                     if _t_end > 0.0:
-                        _lo = _prev_win_end[0] if _prev_win_end[0] > 0.0 else _onset
-                        _n_win_markers = sum(1 for _t_m, _ in _markers if _lo < _t_m <= _t_end)
-                        _prev_win_end[0] = _t_end
-                    else:
-                        _n_win_markers = 0
-                    if _n_win_markers > 1 and not _marker_warned[2]:
+                        while (
+                            _n_counted[0] < len(_markers) and _markers[_n_counted[0]][0] <= _t_end
+                        ):
+                            # Those from setup or a dropped window are counted, but are no
+                            # sign of a fast trial rate.
+                            _n_in_span += _markers[_n_counted[0]][0] >= _onset
+                            _n_counted[0] += 1
+                            _n_win_markers += 1
+                    if _n_in_span > 1 and not _marker_warned[2]:
                         _marker_warned[2] = True
                         logger.warning(
                             "%d markers arrived within one analysis window. The trial "
                             "rate is outrunning the neurofeedback cadence, so only the "
                             "last one labels the window.",
-                            _n_win_markers,
+                            _n_in_span,
                         )
                     _in_gate = gate_conditions is None or _condition in gate_conditions
                     if not _in_gate:
@@ -3473,6 +3533,13 @@ class RTStream(ModalityMixin):
                 brain_plot.plotter.close()
             except Exception:
                 logger.debug("Closing the brain plotter failed.", exc_info=True)
+        # Let go of them, so they are freed on this thread when record_main
+        # returns: the acquisition thread's closures read these variables (and
+        # take None as no viewer), and one that outlived the join, or a failed
+        # save's traceback, would otherwise keep them alive.
+        nf_plot = raw_plot = topo_plot = brain_plot = conn_plot = None
+        signal_timer = conn_timer = topo_timer = brain_timer = raw_timer = None
+        _paced = shedder = None
 
         try:
             saved_files = self.save(
