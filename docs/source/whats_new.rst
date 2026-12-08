@@ -44,6 +44,13 @@ Enhancements
 Bug fixes
 ^^^^^^^^^
 
+- The ``argmax_freq`` modality read 0 Hz on every window: it subtracted a 1/f
+  background in V²/Hz from a spectrum in other units, and its peak fit failed.
+  It now finds the peak to within a fraction of a hertz, inside the band.
+- :class:`~mne_rt.viz.NFPlot`'s side panel no longer cuts off its right edge:
+  it widens to fit its rows in each platform's fonts, and long modality names
+  shorten with "…" and show in full on hover. Its "+" and "−" scale buttons
+  show their signs again.
 - :meth:`~mne_rt.RTStream.record_main` frees its windows when it returns. They
   were freed whenever Python's garbage collector next ran, which could be inside
   a later session or on another thread, and crash it.
@@ -97,6 +104,9 @@ Documentation
   MNE's is: ``stable/``, ``dev/`` and one folder per release.
 - A new front page: short, with a card per area over a loop of its viewer, and
   logos that suit both light and dark mode.
+- **Tutorials**, as MNE's: short lessons that run on simulated data, starting
+  with an :ref:`introduction <tut-overview>` that replaces the User Guide. The
+  examples are grouped by topic, each card showing its figure; old links still work.
 - The viewer videos are recorded again as 40-second tours of each viewer, 48 MB
   in all rather than 205, with a new one for
   :class:`~mne_rt.viz.EvokedBrainPlot`.

@@ -191,15 +191,25 @@ bibtex_default_style = 'unsrt'
 # Sphinx Gallery
 
 _examples_root = os.path.abspath(os.path.join(_here, '..', '..', 'examples'))
+_tutorials_root = os.path.abspath(os.path.join(_here, '..', '..', 'tutorials'))
 
 # MNE_RT_PLOT_GALLERY=0 builds the pages without running the examples (pull
 # requests do); a bool here, as `-D plot_gallery=0` arrives as a string.
 plot_gallery = os.environ.get("MNE_RT_PLOT_GALLERY", "1").lower() not in ("0", "false", "no", "off")
 
+# One folder per category, in this order; a new category is added here too.
+_example_categories = ['neurofeedback', 'artifacts', 'epochs', 'decoding']
+_tutorial_categories = ['intro']
+
 sphinx_gallery_conf = {
-    'examples_dirs':        _examples_root,
-    'gallery_dirs':         'auto_examples',
-    'filename_pattern':     r'ex_.*\.py',
+    'examples_dirs':        [_tutorials_root, _examples_root],
+    'gallery_dirs':         ['auto_tutorials', 'auto_examples'],
+    'subsection_order':     [f'../../tutorials/{c}' for c in _tutorial_categories]
+                            + [f'../../examples/{c}' for c in _example_categories],
+    'within_subsection_order': 'FileNameSortKey',
+    'remove_config_comments': True,
+    'thumbnail_size':       (640, 400),  # sharp at the cards' width
+    'filename_pattern':     r'(ex|\d\d)_\w+\.py$',
     'run_stale_examples':   False,   # only re-run when source md5 changes
     'plot_gallery':         plot_gallery,
     'download_all_examples': False,
@@ -209,3 +219,41 @@ sphinx_gallery_conf = {
     'abort_on_example_error': False,
     'parallel':             True,
 }
+
+
+# Pages that moved, old path -> new path. Each old page sends visitors on.
+_moved_pages = {
+    'tutorial.html': 'auto_tutorials/intro/10_overview.html',
+    'auto_examples/getting_started/ex_first_session.html': 'auto_tutorials/intro/20_first_session.html',
+}
+for _category, _names in {
+    'neurofeedback': ['ex_alpha_laterality_nf', 'ex_complete_nf_session', 'ex_motor_imagery_nf'],
+    'artifacts': ['ex_artifact_comparison', 'ex_bad_channel_detection', 'ex_maxwell_realtime'],
+    'epochs': ['ex_erp_plots'],
+    'decoding': ['ex_motor_imagery_decode'],
+}.items():
+    for _name in _names:  # at the top of auto_examples until 1.4
+        _moved_pages[f'auto_examples/{_name}.html'] = f'auto_examples/{_category}/{_name}.html'
+
+
+def _redirect_moved_pages(app, exception):
+    # dirhtml and singlehtml lay their pages out differently.
+    if exception is not None or app.builder.name != 'html':
+        return
+    for old, new in _moved_pages.items():
+        path = os.path.join(app.outdir, old)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        target = os.path.relpath(new, os.path.dirname(old) or '.')
+        with open(path, 'w') as fh:
+            fh.write(
+                '<!DOCTYPE html><html><head><meta charset="utf-8">'
+                f'<meta http-equiv="refresh" content="0; url={target}">'
+                f'<link rel="canonical" href="{target}">'
+                # The script keeps a #section of the old link; the refresh is the fallback.
+                f'<script>location.replace("{target}" + location.search + location.hash)</script></head>'
+                f'<body><a href="{target}">Moved here.</a></body></html>\n'
+            )
+
+
+def setup(app):
+    app.connect('build-finished', _redirect_moved_pages)
