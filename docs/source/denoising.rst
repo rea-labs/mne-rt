@@ -48,14 +48,21 @@ converges when the cross-correlation between :math:`\mathbf{r}(t)` and the
 residual :math:`y_i(t)` reaches zero — i.e., when the filter has learned to
 predict the artifact contribution in channel :math:`i` from the reference.
 
-**Stability condition.** The step size must satisfy
-:math:`0 < \mu < 2/(\lambda_{\max}\, q)`, where :math:`\lambda_{\max}` is the
-largest eigenvalue of the reference autocorrelation matrix.  MNE-RT uses a
-normalised variant (NLMS) that adapts :math:`\mu` automatically:
+**Normalised step.** The step is divided by the reference's power, its
+running average :math:`\bar{P}(t)` (time constant ``power_window``, 5 s) plus
+its current value:
 
 .. math::
 
-   \mu_{\mathrm{norm}}(t) = \frac{\mu_0}{\epsilon + \|\mathbf{r}(t)\|^2}
+   \mu(t) = \frac{\mu_0}{\bar{P}(t) + \|\mathbf{r}(t)\|^2},
+   \qquad 0 < \mu_0 \le 1
+
+so :math:`\mu_0` (``mu``, 0.05 by default) does not depend on the data's
+units, and the filter stays stable when an artifact is much larger than usual.
+Between artifacts, when the reference holds only noise, the running average
+keeps the steps small, so what was learned on one blink is kept for the next.
+In a session the weights carry from window to window, adapting once on each
+sample.
 
 **When to use.** Best suited for ocular (EOG) or cardiac (ECG) artifacts
 when a clean reference channel is available.  Requires no calibration
@@ -85,35 +92,54 @@ where :math:`\mathbf{A} \in \mathbb{R}^{p \times p}` is the mixing matrix,
 :math:`\mathbf{W} = \mathbf{A}^{-1}` is the unmixing matrix, and
 :math:`\mathbf{s}(t)` are the independent components (ICs).
 
-**Recursive update.** ORICA updates :math:`\mathbf{W}` with each new sample
-using an exponentially weighted natural-gradient rule:
+**Whitening.** The data are first whitened with their exponentially weighted
+covariance :math:`\mathbf{C}`, estimated from the calibration data and then
+updated block by block with the forgetting factor ``forgetfac``. With
+``n_components`` below the channel count, only the strongest principal
+components are kept: ICA needs about :math:`20 n^2` samples to separate
+:math:`n` sources, so with many channels and a short baseline fewer components
+separate better.
+
+**Unmixing update.** On whitened data :math:`\mathbf{y} = \mathbf{W}\mathbf{z}`,
+each block of samples moves :math:`\mathbf{W}` along the extended-infomax
+natural gradient :footcite:p:`bell1995information`:
 
 .. math::
 
-   \mathbf{W}(t) \leftarrow \mathbf{W}(t)
-   + \lambda(t)\,
-   \bigl[\mathbf{I} - \mathbf{f}\!\left(\mathbf{s}(t)\right)\mathbf{s}(t)^\top\bigr]\,
-   \mathbf{W}(t)
+   \mathbf{W} \leftarrow \mathbf{W} + \eta\,
+   \bigl[\mathbf{I} - \mathbf{K}\tanh(\mathbf{y})\mathbf{y}^\top
+   - \mathbf{y}\mathbf{y}^\top\bigr]\,\mathbf{W}
 
-where :math:`\mathbf{f}(\cdot)` is a nonlinear score function (e.g.,
-:math:`f(s) = \tanh(s)` for super-Gaussian sources) and :math:`\lambda(t)` is
-a decreasing forgetting factor that controls how fast old data are discarded.
+where :math:`\mathbf{K}` is diagonal, :math:`+1` for super-Gaussian
+components (blinks, spikes) and :math:`-1` for sub-Gaussian ones (rhythms),
+estimated as it goes. :math:`\mathbf{W}` is then made orthogonal again.
+:meth:`~mne_rt.tools.ORICA.fit` runs this over the baseline in shuffled blocks
+(step 0.1); :meth:`~mne_rt.tools.ORICA.partial_fit` keeps it adapting during
+the session with a small step (0.03), so slow changes are followed without
+losing what was learned.
 
-**Artifact removal.** ICs whose kurtosis, focal power, or spatial map
-match known artifact signatures (blinks, muscle, ECG) are identified and
-zeroed before back-projection:
+**Artifact removal.** The components whose sensor map correlates with the
+blink template (:meth:`~mne_rt.RTStream.get_blink_template`) above a threshold
+are subtracted from the data:
 
 .. math::
 
-   \hat{\mathbf{x}}(t) = \mathbf{A}_{\text{clean}}\,
-   \mathbf{W}_{\text{clean}}\, \mathbf{x}(t)
+   \hat{\mathbf{x}}(t) = \mathbf{x}(t) - \sum_{i \in \text{blink}}
+   \mathbf{a}_i\, s_i(t)
 
-where the subscript "clean" denotes the subsets of columns / rows with
-artifact ICs removed.
+where :math:`\mathbf{a}_i` is component :math:`i`'s map and :math:`s_i(t)` its
+time course.
 
-**When to use.** Suitable for EEG with diverse artifact types.  No reference
-channel is required.  Because :math:`\mathbf{W}` adapts continuously, ORICA
-tracks slow non-stationarities (electrode drift, changing impedances).
+**In a session.** With ``artifact_correction="orica"``,
+:meth:`~mne_rt.RTStream.record_main` fits ORICA on the baseline, keeping as
+many components as the baseline supports, adapts it on each new sample in
+blocks of ``block_size`` (whatever the window step), and removes the
+components matching the blink template (threshold 0.7). It refuses to start
+without a template or with a baseline shorter than four blocks.
+
+**When to use.** Blink removal without a reference channel, when a baseline
+with blinks has been recorded. Because :math:`\mathbf{W}` keeps adapting,
+ORICA follows slow changes such as electrode drift.
 
 ----
 
@@ -344,51 +370,54 @@ ASR — Artifact Subspace Reconstruction
 
 **Class:** :class:`mne_rt.tools.ASRDenoiser`
 
-ASR :footcite:p:`mullen2015real` :footcite:p:`de2018robust` learns the
-covariance statistics of a clean baseline segment, then projects out
-components that deviate beyond a threshold in subsequent data windows.
+ASR :footcite:p:`mullen2015real` learns the statistics of a clean baseline,
+then, in each new window, finds the directions in which the data are far
+stronger than they ever were in it, and replaces the activity in those
+directions by what the clean directions predict.
 
-**Calibration.** The baseline recording is divided into overlapping windows of
-length :math:`T_{\mathrm{win}}`.  The sample covariance per window is:
-
-.. math::
-
-   \mathbf{C}_j = \frac{1}{n_j} \mathbf{X}_j \mathbf{X}_j^\top
-
-Windows with the highest total power (top ``max_dropout_fraction`` fraction
-by :math:`\operatorname{tr}(\mathbf{C}_j)`) are discarded as likely artifactual.
-The mean of the remaining *clean* covariances is eigendecomposed:
-
-.. math::
-
-   \mathbf{C}_0 = \mathbf{U}\,\mathrm{diag}(d_1,\dots,d_p)\,\mathbf{U}^\top
-
-Per-component RMS thresholds are set as:
+**Calibration.** The baseline is cut into overlapping windows of length
+:math:`T_{\mathrm{win}}`, and those with the most power (the top
+``max_dropout_fraction``) are dropped. The mean covariance of the others,
+:math:`\mathbf{C}_0 = \mathbf{V}_0\,\mathrm{diag}(d_k)\,\mathbf{V}_0^\top`,
+gives the mixing matrix :math:`\mathbf{M} = \mathbf{C}_0^{1/2}`. In each
+window, the RMS of each component :math:`\mathbf{V}_0^\top\mathbf{x}` is
+measured; its median :math:`\mu_k` and robust spread :math:`\sigma_k` (from
+the median absolute deviation) set the threshold matrix
 
 .. math::
 
-   T_k = \sigma \cdot \sqrt{d_k}, \qquad k = 1,\dots,p
+   \mathbf{T} = \mathrm{diag}(\mu_k + c\,\sigma_k)\,\mathbf{V}_0^\top
 
-where :math:`\sigma` = ``cutoff`` (default 5).
+where :math:`c` is ``cutoff`` (default 20).
 
-**Cleaning (online).** For each incoming window
-:math:`\mathbf{X} \in \mathbb{R}^{p \times n}`:
+**Cleaning (online).** For each window :math:`\mathbf{X}`, with covariance
+:math:`\mathbf{C} = \mathbf{V}\mathbf{D}\mathbf{V}^\top`:
 
-1. Project to calibration-component space:
-   :math:`\mathbf{Z} = \mathbf{U}^\top(\mathbf{X} - \bar{\mathbf{x}})`.
-2. Compute per-component RMS:
-   :math:`r_k = \sqrt{\operatorname{mean}(Z_k^2)}`.
-3. Zero artifact-dominated components: :math:`Z_k \leftarrow 0` if
-   :math:`r_k > T_k`.
-4. Back-project and restore the mean:
-   :math:`\hat{\mathbf{X}} = \mathbf{U}\mathbf{Z} + \bar{\mathbf{x}}`.
+1. Component :math:`j` of the window is an artifact when its variance
+   :math:`D_j` exceeds :math:`\lVert\mathbf{T}\mathbf{v}_j\rVert^2`, the
+   calibration's threshold in its direction. At most ``max_dims`` of the
+   channels are, the weakest components always being kept.
+2. With :math:`\mathbf{K}` the diagonal of kept components, the window is
+   reconstructed as
 
-Because steps 1–4 reduce to two matrix multiplies, the per-chunk runtime is
-:math:`\mathcal{O}(p^2 n)`.
+   .. math::
 
-**When to use.** General-purpose EEG artifact suppressor.  Robust to
-transient high-amplitude artifacts (muscle bursts, electrode pops).
-Requires a brief clean baseline (``fit_asr()`` records 60 s by default).
+      \hat{\mathbf{X}} = \mathbf{M}\,
+      \bigl(\mathbf{K}\mathbf{V}^\top\mathbf{M}\bigr)^{+}\,
+      \mathbf{V}^\top\mathbf{X}
+
+   so the artifact directions are filled in from the clean ones, as the
+   calibration relates them. A window without artifact components is left
+   unchanged.
+
+The per-window cost is one eigendecomposition of a :math:`p \times p` matrix
+and a few matrix products. The cutoff is high because the strongest direction
+of a short window always looks stronger than the calibration's: below about
+10, clean windows are changed too. The spectral weighting of the original
+method is not applied, and the data should be high-pass filtered.
+
+**When to use.** Short, large artifacts on many channels: movement, electrode
+pops, muscle bursts. Requires a clean baseline (``mne-rt run`` records 60 s).
 
 ----
 
@@ -521,7 +550,7 @@ majority vote to flag persistently bad channels.
     Flags both excessively noisy and suspiciously quiet channels.
 
 ``"correlation"``
-    Channels whose mean Pearson correlation with their :math:`K` nearest
+    Channels whose median absolute correlation with their :math:`K` nearest
     spatial neighbours falls below ``corr_threshold``.  Requires channel
     positions to be set in ``info`` (montage applied).
 

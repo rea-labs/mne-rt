@@ -44,6 +44,21 @@ Enhancements
 Bug fixes
 ^^^^^^^^^
 
+- ASR removed little: it zeroed the calibration's fixed components above a
+  threshold, so an artifact with a new map spread below it on each, and 96 % of a
+  movement artifact stayed. It now finds each window's own artifact directions and
+  reconstructs them from the clean ones, as published.
+- :class:`~mne_rt.tools.BadChannelDetector` declared every channel bad with
+  ``method="all"`` and a montage set: its correlation criterion divided each
+  correlation by the number of samples once too often. It now flags only
+  channels poorly correlated with most of their neighbours.
+- ORICA removed no blinks: its whitening never left the identity, its update was
+  not an ICA rule, and ``artifact_correction="orica"`` never fitted it and removed
+  components picked by chance. It is now fitted on the baseline and keeps adapting,
+  and a session without a blink template is refused.
+- LMS artifact correction removed nothing: its step was not normalised, so on
+  data in volts its weights barely moved, and in a session they restarted every
+  window. It now removes most of a blink, whatever the units.
 - The ``argmax_freq`` modality read 0 Hz on every window: it subtracted a 1/f
   background in V²/Hz from a spectrum in other units, and its peak fit failed.
   It now finds the peak to within a fraction of a hertz, inside the band.
@@ -88,6 +103,17 @@ Bug fixes
 API changes
 ^^^^^^^^^^^
 
+- :class:`~mne_rt.tools.ASRDenoiser` and :meth:`~mne_rt.RTStream.fit_asr` default
+  to ``cutoff=20`` (was 5, which now changes most clean windows), and
+  :class:`~mne_rt.tools.ASRDenoiser` has ``max_dims`` and ``window_len_``.
+- :class:`~mne_rt.tools.ORICA` has :meth:`~mne_rt.tools.ORICA.fit`,
+  ``n_components`` and ``mixing_``; ``learning_rate`` (now 0.03) and
+  ``forgetfac`` (now 0.99) changed defaults, and ``find_blink_ic`` compares the
+  template with sensor-space maps.
+- The ``mu`` of :class:`~mne_rt.tools.AdaptiveLMSFilter` and
+  :func:`~mne_rt.tools.remove_blinks_lms` is now a normalised step in ``(0, 1]``,
+  0.05 by default (was 0.01, in the data's units); both take ``sfreq``, and
+  ``transform`` takes ``n_new`` for overlapping windows.
 - :attr:`BrainPlot.surf <mne_rt.viz.BrainPlot.surf>` is ``None`` while the
   cortex is part unfolded.
 - MNE-RT logs through the ``"mne_rt"`` logger, prefixed ``[mne-rt]``, rather
@@ -105,8 +131,11 @@ Documentation
 - A new front page: short, with a card per area over a loop of its viewer, and
   logos that suit both light and dark mode.
 - **Tutorials**, as MNE's: short lessons that run on simulated data, starting
-  with an :ref:`introduction <tut-overview>` that replaces the User Guide. The
-  examples are grouped by topic, each card showing its figure; old links still work.
+  with an :ref:`introduction <tut-overview>` that replaces the User Guide, and
+  :ref:`real-time features <sphx_glr_auto_tutorials_features>`, each modality
+  shown on a signal made to move it, and :ref:`feedback protocols
+  <sphx_glr_auto_tutorials_protocols>`. The examples are grouped by topic, each
+  card showing its figure; old links still work.
 - The viewer videos are recorded again as 40-second tours of each viewer, 48 MB
   in all rather than 205, with a new one for
   :class:`~mne_rt.viz.EvokedBrainPlot`.

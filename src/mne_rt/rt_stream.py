@@ -68,12 +68,12 @@ from mne_rt.tools import (
     _compute_inv_operator,
     create_blink_template,
     get_params,
-    remove_blinks_lms,
 )
 from mne_rt.tools.adaptive_gedai import AdaptiveMultibandGEDAIDenoiser, _CausalGEDAIWindow
 from mne_rt.tools.asr import ASRDenoiser
 from mne_rt.tools.bids_io import _build_bids_stem, describe_nf_columns, write_nf_beh_tsv
 from mne_rt.tools.gedai import GEDAIDenoiser
+from mne_rt.tools.lms import AdaptiveLMSFilter
 from mne_rt.tools.maxwell import RTMaxwellFilter
 from mne_rt.tools.orica import ORICA
 from mne_rt.viz._brain_data import N_ICO5, to_display
@@ -2123,7 +2123,9 @@ class RTStream(ModalityMixin):
             ``picks``.
         RuntimeError
             If ``artifact_correction="gedai"`` but
-            :meth:`fit_gedai` has not been called.
+            :meth:`fit_gedai` has not been called, or
+            ``artifact_correction="orica"`` without a blink template from
+            :meth:`get_blink_template`.
         Exception
             Whatever ended the acquisition loop early — a stream that stopped
             delivering data, a modality that raised — re-raised unchanged once
@@ -2208,8 +2210,10 @@ class RTStream(ModalityMixin):
         if self.artifact_correction == "lms":
             # indexes the acquired window, which excludes bads
             ref_ch_idx = self._acquired_ch_names().index(ref_channel)
+            # One filter for the session, so its weights carry from window to window.
+            _lms = AdaptiveLMSFilter(ref_ch_idx=ref_ch_idx, sfreq=self._sfreq)
         elif self.artifact_correction == "orica":
-            self.run_orica(n_channels=len(self._acquired_ch_names()), forgetfac=0.99)
+            _orica_template = self._orica_setup()
         elif self.artifact_correction == "gedai":
             if not hasattr(self, "gedai") or self.gedai is None:
                 raise RuntimeError(
@@ -2220,11 +2224,25 @@ class RTStream(ModalityMixin):
                 raise RuntimeError(
                     "Call fit_asr() after baseline recording before starting an ASR session."
                 )
+            asr_len = getattr(self.asr, "window_len_", None)
+            if asr_len is None:
+                raise RuntimeError("Call fit_asr() before starting an ASR session.")
+            if not 0.75 <= winsize / asr_len <= 1.33:
+                logger.warning(
+                    "ASR was calibrated on %.2f s windows but the session's are %.2f s, "
+                    "so it will change clean windows (shorter) or miss artifacts "
+                    "(longer): pass window_len=%.2f to fit_asr().",
+                    asr_len,
+                    winsize,
+                    winsize,
+                )
         elif self.artifact_correction == "maxwell":
             if not hasattr(self, "maxwell_filter") or self.maxwell_filter is None:
                 raise RuntimeError(
                     "Call fit_maxwell() before record_main() to initialise Maxwell filtering."
                 )
+
+        _corr_last_ts = [None]  # the newest sample LMS or ORICA has adapted on
 
         # Modality preparation. A name may carry an instance label
         # ("source_connectivity@theta"): the base picks the config and method, the
@@ -2804,17 +2822,29 @@ class RTStream(ModalityMixin):
                 self.gedai.latency,
             )
 
-        def _correct(data: np.ndarray) -> np.ndarray:
+        def _n_new(data: np.ndarray, ts: Optional[np.ndarray]) -> int:
+            """Windows overlap and their onsets drift: adapt once on each sample,
+            those newer than the last window's."""
+            n_new = data.shape[1]
+            if ts is not None and _corr_last_ts[0] is not None:
+                n_new = int(np.count_nonzero(ts > _corr_last_ts[0]))
+            if ts is not None and ts[-1] > 0:
+                _corr_last_ts[0] = float(ts[-1])
+            return n_new
+
+        def _correct(data: np.ndarray, ts: Optional[np.ndarray] = None) -> np.ndarray:
             if self.artifact_correction == "lms":
                 art_tic = time.time()
-                data = remove_blinks_lms(data, ref_ch_idx=ref_ch_idx, n_taps=5, mu=0.01)
+                data = _lms.transform(data, n_new=_n_new(data, ts))
                 if estimate_delays:
                     _art_delays.append(time.time() - art_tic)
             elif self.artifact_correction == "orica":
                 art_tic = time.time()
-                data = self.orica.denoise(
-                    data, self.orica.find_blink_ic(self.blink_template, threshold=0.4)[0]
-                )
+                n_new = _n_new(data, ts)
+                if n_new:
+                    self.orica.partial_fit(data[:, -n_new:])
+                blink_idx, _ = self.orica.find_blink_ic(_orica_template, threshold=0.7)
+                data = self.orica.denoise(data, blink_idx)
                 if estimate_delays:
                     _art_delays.append(time.time() - art_tic)
             elif self.artifact_correction == "gedai":
@@ -3069,7 +3099,7 @@ class RTStream(ModalityMixin):
                             _n_artifact_windows[0] += 1
 
                     _raw_chunks.append(data.copy())
-                    data = _gedai_clean if _gedai_clean is not None else _correct(data)
+                    data = _gedai_clean if _gedai_clean is not None else _correct(data, _ts)
 
                     if track_snr:
                         from mne_rt.tools import compute_bandpower
@@ -4009,17 +4039,22 @@ class RTStream(ModalityMixin):
             random_state=random_state,
             iclabel_threshold=iclabel_threshold,
         )
+        # The channels ICA was fitted on, the template's rows: good data channels.
+        self.blink_template_ch_names = (
+            self.raw_baseline.copy().pick("data", exclude="bads").ch_names
+        )
 
     def run_orica(
         self,
         n_channels: int,
-        learning_rate: float = 0.1,
+        learning_rate: float = 0.03,
         block_size: int = 256,
         online_whitening: bool = True,
         calibrate_pca: bool = False,
-        forgetfac: float = 1.0,
+        forgetfac: float = 0.99,
         nonlinearity: str = "tanh",
         random_state: Optional[int] = None,
+        n_components: Union[int, float, None] = None,
     ) -> None:
         """Initialise an Online Recursive ICA (ORICA) instance.
 
@@ -4035,10 +4070,10 @@ class RTStream(ModalityMixin):
             Number of EEG/MEG channels.  Must match the channel count
             of the data passed to each subsequent :meth:`~mne_rt.tools.ORICA.partial_fit`
             or :meth:`~mne_rt.tools.ORICA.fit_transform` call.
-        learning_rate : float, default 0.1
-            Step size for the online natural-gradient update of the
-            unmixing matrix W.  Larger values adapt faster but may
-            oscillate; values in [0.01, 0.2] are typically stable.
+        learning_rate : float, default 0.03
+            Step of the online natural-gradient update of the unmixing
+            matrix W during the session. Larger values adapt faster but may
+            lose what was learned from the baseline.
         block_size : int, default 256
             Number of samples per update block.  Smaller blocks give
             finer temporal resolution at the cost of noisier gradient
@@ -4048,23 +4083,20 @@ class RTStream(ModalityMixin):
             each block before the ICA update, keeping the algorithm
             numerically stable as signal variance drifts.
         calibrate_pca : bool, default False
-            If ``True``, run a batch PCA on the first block to
-            initialise the whitening matrix before switching to
-            online updates.  Recommended when starting cold with no
-            prior covariance estimate.
-        forgetfac : float, default 1.0
-            Exponential forgetting factor for the online covariance
-            estimate (1.0 = no forgetting; 0.99 → slowly decaying
-            influence of older samples).  Values < 1 help track
-            gradual changes in the mixing matrix.
+            If ``True``, the whitening is estimated from the baseline and
+            then kept fixed.
+        forgetfac : float, default 0.99
+            Forgetting factor of the running covariance, per block
+            (1.0 = no forgetting). Values < 1 follow gradual changes.
         nonlinearity : str, default "tanh"
-            Score function used in the natural-gradient ICA update.
-            ``"tanh"`` works well for super-Gaussian sources (spikes,
-            blinks); ``"logcosh"`` is a smooth approximation with
-            similar properties.
+            Score function of the extended-infomax update: ``"tanh"``,
+            ``"pow3"`` or ``"gauss"``.
         random_state : int | None, default None
-            Seed for reproducible initialisation of the unmixing matrix W.
-            ``None`` uses a random seed.
+            Seed of the order in which the baseline is visited when fitting.
+        n_components : int | float | None, default None
+            Principal components kept before ICA (see
+            :class:`~mne_rt.tools.ORICA`). :meth:`record_main` chooses as many
+            as its baseline supports when it creates one.
 
         See Also
         --------
@@ -4074,10 +4106,11 @@ class RTStream(ModalityMixin):
 
         Notes
         -----
-        :meth:`run_orica` is called automatically inside
-        :meth:`record_baseline` when ``artifact_correction="orica"``
-        is set on the :class:`RTStream` instance.  Call it manually
-        only if you need to tune the ORICA hyperparameters.
+        With ``artifact_correction="orica"``, :meth:`record_main` creates one
+        with the defaults if none matches the analysed channels, fits it on
+        the baseline, then adapts it on each new sample and removes the
+        components matching the blink template of :meth:`get_blink_template`.
+        Call it before :meth:`record_main` only to tune these settings.
         """
         self.orica = ORICA(
             n_channels=n_channels,
@@ -4088,7 +4121,53 @@ class RTStream(ModalityMixin):
             forgetfac=forgetfac,
             nonlinearity=nonlinearity,
             random_state=random_state,
+            n_components=n_components,
         )
+
+    def _orica_setup(self) -> np.ndarray:
+        """Fit ORICA on the baseline and return the blink template, both on the
+        analysed channels. Refused without a template, as ORICA would then
+        remove nothing or components picked by chance."""
+        template = getattr(self, "blink_template", None)
+        if template is None:
+            raise RuntimeError(
+                'artifact_correction="orica" needs a blink template: call '
+                "get_blink_template() after record_baseline(). If it found no blink "
+                "component in the baseline, there is nothing for ORICA to remove."
+            )
+        names = self._acquired_ch_names()
+        template = np.asarray(template, dtype=float).ravel()
+        t_names = getattr(self, "blink_template_ch_names", None)
+        if t_names is not None and len(t_names) == template.size:
+            missing = [ch for ch in names if ch not in t_names]
+            if missing:
+                raise RuntimeError(
+                    f"The blink template has no value for the analysed channels {missing}; "
+                    "leave them out with picks."
+                )
+            template = template[[list(t_names).index(ch) for ch in names]]
+        elif template.size != len(names):
+            raise RuntimeError(
+                f"The blink template has {template.size} values for {len(names)} analysed channels."
+            )
+        baseline = self._baseline_data()
+        orica = getattr(self, "orica", None)
+        if orica is None or orica.n_channels != len(names):
+            # ICA needs about 20 n**2 samples for n sources: as many components
+            # as the baseline supports.
+            n_comp = int(np.clip(np.sqrt(baseline.shape[1] / 20), 2, len(names)))
+            self.run_orica(n_channels=len(names), n_components=n_comp)
+        if baseline.shape[1] < 4 * self.orica.block_size:
+            raise RuntimeError(
+                f"The baseline has {baseline.shape[1]} samples, too few to fit ORICA "
+                f"(at least {4 * self.orica.block_size}); record a longer one, ideally "
+                "a minute or more with blinks."
+            )
+        fitted_on = getattr(self, "_orica_fitted_on", (None, None))
+        if fitted_on[0] is not self.raw_baseline or fitted_on[1] != tuple(names):
+            self.orica.fit(baseline)
+            self._orica_fitted_on = (self.raw_baseline, tuple(names))
+        return template
 
     @verbose
     def fit_gedai(
@@ -4296,7 +4375,7 @@ class RTStream(ModalityMixin):
     @verbose
     def fit_asr(
         self,
-        cutoff: float = 5.0,
+        cutoff: float = 20.0,
         window_len: float = 1.0,
         max_dropout_fraction: float = 0.1,
         verbose: Union[bool, str, None] = None,
@@ -4308,11 +4387,11 @@ class RTStream(ModalityMixin):
 
         Parameters
         ----------
-        cutoff : float, default 5.0
-            Rejection threshold in standard deviations above the clean-data
-            RMS per component.  Lower values (e.g. 3) are more aggressive;
-            higher values (e.g. 10) are more conservative.
-            The Mullen et al. (2015) default is 5.0.
+        cutoff : float, default 20.0
+            Threshold in robust standard deviations of the baseline's window
+            RMS per component (see :class:`~mne_rt.tools.ASRDenoiser`).
+            Lower values remove more, but below about 10 clean windows are
+            changed too.
         window_len : float, default 1.0
             Calibration window length in seconds.  Shorter windows give more
             estimates but with higher variance.  Recommend 0.5–1.0 s.
@@ -4342,21 +4421,37 @@ class RTStream(ModalityMixin):
         Examples
         --------
         >>> nf.record_baseline(baseline_duration=120)
-        >>> nf.fit_asr(cutoff=5.0)
+        >>> nf.fit_asr(cutoff=20.0)
         >>> nf.record_main(duration=600)  # with nf = RTStream(..., artifact_correction="asr")
         """
         if not hasattr(self, "raw_baseline") or self.raw_baseline is None:
             raise RuntimeError("Run record_baseline() before calling fit_asr().")
 
+        sfreq = float(self.raw_baseline.info["sfreq"])
+        baseline = self._baseline_data()
+        if self.bandpass_freq is not None:
+            # The session's windows are filtered (causally, by the stream):
+            # calibrate on the baseline filtered the same way.
+            baseline = mne.filter.filter_data(
+                baseline,
+                sfreq,
+                self.bandpass_freq[0],
+                self.bandpass_freq[1],
+                method="iir",
+                iir_params=dict(order=4, ftype="butter", output="sos"),
+                phase="forward",
+                verbose=False,
+            )
+        if self.bandpass_freq is None or self.bandpass_freq[0] is None:
+            logger.warning(
+                "ASR expects high-pass filtered data: without bandpass_freq, slow "
+                "drifts count as artifacts."
+            )
         self.asr = ASRDenoiser(
             cutoff=cutoff,
             max_dropout_fraction=max_dropout_fraction,
         )
-        self.asr.fit(
-            self._baseline_data(),
-            sfreq=float(self.raw_baseline.info["sfreq"]),
-            window_len=window_len,
-        )
+        self.asr.fit(baseline, sfreq=sfreq, window_len=window_len)
         logger.info("ASR fitted (cutoff=%.1f) from baseline.", cutoff)
 
     @verbose
