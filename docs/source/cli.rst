@@ -472,11 +472,11 @@ Available feature modalities
    * - ``laterality_erd_ers``
      - ERD/ERS computed separately per hemisphere
    * - ``hjorth``
-     - Hjorth activity, mobility, complexity (time-domain)
+     - Hjorth complexity, or mobility in Hz (time-domain)
    * - ``spectral_centroid``
      - Frequency-weighted spectral centroid
    * - ``entropy``
-     - Spectral, approximate, or sample entropy
+     - Spectral, approximate, sample or SVD entropy
    * - ``argmax_freq``
      - Dominant frequency peak
    * - ``individual_peak_power``

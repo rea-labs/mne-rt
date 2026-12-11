@@ -44,6 +44,19 @@ Enhancements
 Bug fixes
 ^^^^^^^^^
 
+- :meth:`~mne_rt.RTStream.fit_gedai` warns when multiband GEDAI is used with a session
+  filter narrower than 4-30 Hz, where its calibration was not checked.
+- :func:`~mne_rt.tools.simulate_nf_session` with 128 or 256 channels puts alpha at the
+  back and blinks at the front, choosing those channels by position, and no longer
+  changes MNE's log level.
+- NFPlot and the session report show ``hjorth`` mobility in Hz.
+- With ``zscore_normalize=True``, ``signal_smoothing`` restarts on the first z-scored
+  value, so the warm-up's native values no longer leak into the z-scores.
+- ``individual_peak_power`` takes the strongest baseline peak in the band, and
+  ``peak_alpha_freq`` resolves frequencies to ``1 / winsize`` rather than 1 Hz.
+- :func:`~mne_rt.tools.simulate_nf_session` lays out 32 channels with ``biosemi32``,
+  and :func:`~mne_rt.tools.simulate_raw` no longer writes into the working directory,
+  sets MNE's log level or warns about an average reference.
 - :class:`~mne_rt.tools.BadChannelDetector` compares channels within their type,
   so MEG channels are no longer flat at EEG's threshold or scored against EEG.
 - Single-band ``artifact_correction="gedai"`` is refused without a blink template
@@ -121,6 +134,11 @@ Bug fixes
 API changes
 ^^^^^^^^^^^
 
+- ``mne-rt`` commands report through a logger rather than ``print``, silenced with
+  ``--verbose ERROR``; the ``fit`` methods of ASR, ORICA and LMS take ``verbose=``.
+- ``hjorth`` reports complexity, or mobility in Hz with ``measure="mobility"``, rather
+  than the mean of the two, and :func:`~mne_rt.tools.simulate_raw` saves only when
+  given ``fname_save``.
 - :meth:`~mne_rt.tools.GEDAIDenoiser.find_noise_components` is deprecated: GEDAIDenoiser
   removes components matching an artifact map, as RawPlot's GEDAI option now does.
 - :class:`~mne_rt.protocols.UpDownStaircaseProtocol` defaults to ``n_up=2,

@@ -2387,7 +2387,7 @@ class RTStream(ModalityMixin):
             "cfc_sensor": 1.0,
             "erd_ers": 50.0,
             "laterality": 2.0,
-            "hjorth": 5.0,
+            "hjorth": 2.0,  # complexity, 1 for a sine
             "spectral_centroid": 5.0,
             "scp": 50e-6,
             "decode": 1.0,
@@ -2399,6 +2399,8 @@ class RTStream(ModalityMixin):
         # needs an entry: an instance inherits its base modality's scale unless
         # the caller gave it one of its own.
         for s in specs:
+            if s.base == "hjorth" and self.mod_params_dict[s.name].get("measure") == "mobility":
+                scales_dict.setdefault(s.name, 13.0)  # Hz
             if s.name not in scales_dict and s.base in scales_dict:
                 scales_dict[s.name] = scales_dict[s.base]
         if zscore_normalize:
@@ -2586,6 +2588,7 @@ class RTStream(ModalityMixin):
                 display_smoothing=display_smoothing,
                 # Its row shows each modality's part of it (contributions()).
                 combined=combined_name if combiner is not None else None,
+                units={m: _unit_for(m, self.mod_params_dict.get(m)) for m in _display_mods},
             )
             nf_plot.show()
 
@@ -3144,8 +3147,9 @@ class RTStream(ModalityMixin):
                         if conn_queue is not None and isinstance(nf_val, EdgeValues):
                             _conn_snap[m] = _edge_snapshot(nf_val, time.monotonic())
                         nf_val = _apply_zscore(m, float(nf_val))
-                        # EMA smoothing: seed on first window, then blend
-                        if m not in _ema:
+                        # EMA smoothing: seed on the first window, and again on the first
+                        # z-scored one, as the warm-up's values are in native units.
+                        if m not in _ema or (zscore_normalize and _z_n[m] == zscore_warmup):
                             _ema[m] = nf_val
                         else:
                             nf_val = signal_smoothing * nf_val + (1.0 - signal_smoothing) * _ema[m]
@@ -4274,7 +4278,10 @@ class RTStream(ModalityMixin):
             covariance over a finite trailing epoch sized by the band's
             characteristic period. It can be called every chunk, but output
             is delayed by ``self.gedai.latency`` seconds and begins with
-            calibration history. ``band`` is ignored in this mode.
+            calibration history. ``band`` is ignored in this mode. It is
+            calibrated on the unfiltered baseline, which was checked against
+            session filters down to 4-30 Hz; a narrower ``bandpass_freq``
+            gives a warning.
 
             .. important::
                Multiband mode requires the optional ``gedai`` package
@@ -4399,6 +4406,20 @@ class RTStream(ModalityMixin):
                 prefilter_mode=causal_prefilter_mode,
                 broadband_pass=causal_broadband_pass,
             )
+            # Unfiltered, as pyGEDAI's input path expects: its own prefilters
+            # remove what a broad session filter does (on simulated blinks,
+            # fitting on the filtered baseline gave the same result at 1-40,
+            # 1-30 and 4-30 Hz). Narrower filters were not checked.
+            bp = self.bandpass_freq
+            if bp is not None and ((bp[0] or 0) > 4.0 or (bp[1] or np.inf) < 30.0):
+                warn(
+                    f"Multiband GEDAI is calibrated on the unfiltered baseline, which was "
+                    f"checked against session filters down to 4-30 Hz, not against "
+                    f"bandpass_freq={tuple(bp)}. Its cleaning may not match the "
+                    "filtered windows; widen the filter or use multiband=False.",
+                    RuntimeWarning,
+                    stacklevel=3,
+                )
             self.gedai.fit(data=self._baseline_data(), leadfield=L)
             logger.info(
                 "GEDAI fitted in delayed Haar multiband mode (%d bands, %s, %.3f s output delay).",
@@ -5338,7 +5359,7 @@ class RTStream(ModalityMixin):
             # _label_for already appends the instance label, so adding it again
             # renders "Power (alpha)\n(alpha)".
             ylabel = _label_for(mod)
-            unit = _unit_for(mod)
+            unit = _unit_for(mod, (getattr(self, "mod_params_dict", {}) or {}).get(mod))
             ax.set_ylabel(f"{ylabel}\n{unit}" if unit else ylabel, fontsize=8)
             if mod == combined:
                 ax.set_facecolor("#fbfbfd")

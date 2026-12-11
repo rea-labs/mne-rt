@@ -131,10 +131,54 @@ def test_entropy(nf_obj):
     assert delay >= 0
 
 
+@pytest.mark.parametrize("method", ["Spectral", "SVD", "AppEn", "SampEn"])
+def test_entropy_is_the_entropy_and_higher_for_noise(method):
+    """Regression: entropy returned its value minus 2, so approximate and
+    sample entropy, which lie below 1, read negative."""
+    from mne_rt.tools import get_params
+
+    obj = _make_dummy_modality_mixin()
+    config = Path(mne_rt.__file__).parent / "config_methods.yml"
+    obj.params = get_params(str(config), "entropy", {"method": method})
+    n_ch, rng = len(obj.rec_info["ch_names"]), np.random.default_rng(0)
+    t = np.arange(int(obj._sfreq)) / obj._sfreq
+    rhythm = 1e-5 * np.tile(np.sin(2 * np.pi * 10 * t), (n_ch, 1))
+    rhythm += 1e-7 * rng.standard_normal(rhythm.shape)
+    noise = 1e-5 * rng.standard_normal(rhythm.shape)
+    prep = obj._entropy_prep()
+    regular, _ = obj._entropy(rhythm, **prep)
+    irregular, _ = obj._entropy(noise, **prep)
+    assert np.isfinite([regular, irregular]).all()
+    assert 0 < regular < irregular
+
+
+def test_spectral_entropy_leaves_out_a_flat_channel(nf_obj):
+    """A flat channel has no spectrum to normalise; it made every value NaN."""
+    data = DATA.copy()
+    data[0] = 0.0
+    val, _ = _call_modality(nf_obj, "entropy", data)
+    assert np.isfinite(val)
+
+
 def test_hjorth(nf_obj):
     val, delay = _call_modality(nf_obj, "hjorth", DATA)
     assert isinstance(val, float)
     assert delay >= 0
+
+
+def test_hjorth_reports_mobility_in_hz_or_complexity():
+    """Regression: hjorth averaged mobility (rad/sample) and complexity
+    (unitless). A 10 Hz sine has mobility 10 Hz and complexity 1."""
+    obj = _make_dummy_modality_mixin()
+    t = np.arange(int(4 * obj._sfreq)) / obj._sfreq
+    data = np.tile(np.sin(2 * np.pi * 10 * t), (len(obj.rec_info["ch_names"]), 1))
+    for measure, expected in [("mobility", 10.0), ("complexity", 1.0)]:
+        obj.params = {"frange": [8, 13], "measure": measure}
+        val, _ = obj._hjorth(data, **obj._hjorth_prep())
+        assert val == pytest.approx(expected, rel=0.02)
+    obj.params = {"frange": [8, 13], "measure": "activity"}
+    with pytest.raises(ValueError, match="mobility"):
+        obj._hjorth_prep()
 
 
 def test_spectral_centroid(nf_obj):
@@ -212,6 +256,23 @@ def test_argmax_freq_finds_the_peak(freq):
     with pytest.warns(RuntimeWarning, match="no peak"):
         val, _ = obj._argmax_freq(quiet, **precomp)
     assert val == 0.0
+
+
+@pytest.mark.parametrize("seed", [0, 1, 2])
+def test_individual_peak_power_takes_the_strongest_peak(seed):
+    """Regression: with more than one baseline peak in the band (a 10 Hz rhythm
+    on noise often shows several), the centre fell back to the band's middle."""
+    import mne
+
+    from mne_rt.tools import get_params
+
+    obj = _make_dummy_modality_mixin()
+    config = Path(mne_rt.__file__).parent / "config_methods.yml"
+    obj.params = get_params(str(config), "individual_peak_power", {"frange": [8, 14]})
+    rng = np.random.default_rng(seed)
+    data = _pink_eeg(4, int(20 * _SFREQ_ALPHA), _SFREQ_ALPHA, 10.0, rng)
+    obj.raw_baseline = mne.io.RawArray(data, obj.rec_info, verbose=False)
+    assert obj._individual_peak_power_prep()["cf"] == pytest.approx(10.0, abs=0.2)
 
 
 @pytest.mark.parametrize(
@@ -407,6 +468,16 @@ class TestPAFModality:
         assert isinstance(val, float)
         assert np.isfinite(val)
         assert isinstance(prep["_paf_state"][0], float)  # the state it keeps
+
+    def test_resolution_follows_the_window(self):
+        """Regression: Welch segments were capped at 256 samples, 1 Hz at
+        256 Hz, whatever the window; a 4 s window now resolves 0.25 Hz."""
+        obj = self._obj(frange=(8.0, 13.0), smoothing=0.0)
+        obj.winsize = 4.0
+        t = np.arange(int(4 * obj._sfreq)) / obj._sfreq
+        data = np.tile(np.sin(2 * np.pi * 10.25 * t), (len(obj.rec_info["ch_names"]), 1))
+        val, _ = obj._peak_alpha_freq(data, **obj._peak_alpha_freq_prep())
+        assert val == pytest.approx(10.25, abs=0.01)
 
     def test_paf_within_frange(self):
         obj = self._obj(frange=(8.0, 13.0))

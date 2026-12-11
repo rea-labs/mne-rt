@@ -141,7 +141,7 @@ def small_simulated_raw(small_simulated_raw_path):
             start=0.0,
             data_type="eeg",
             sfreq=128.0,
-            n_eeg_channels=32,  # maps to the 61-channel easycap-M10 montage (see montage_map)
+            n_eeg_channels=32,
             add_eog_artifacts=False,
             fname_save=small_simulated_raw_path,
             verbose="ERROR",
@@ -155,7 +155,80 @@ def test_simulate_raw_returns_raw(small_simulated_raw, small_simulated_raw_path)
     import mne
 
     assert isinstance(small_simulated_raw, mne.io.BaseRaw)
-    assert len(small_simulated_raw.ch_names) == 61
+    assert len(small_simulated_raw.ch_names) == 32
     assert small_simulated_raw.info["sfreq"] == pytest.approx(128.0)
     assert np.all(np.isfinite(small_simulated_raw.get_data()))
     assert small_simulated_raw_path.exists()
+
+
+@pytest.mark.parametrize("n_channels", [32, 64])
+def test_simulate_nf_session_lays_out_the_channels_asked_for(n_channels):
+    """Regression: 32 channels used the 61-channel easycap-M10 montage and
+    raised IndexError; other counts silently became 64."""
+    raw, _ = simulate_nf_session(duration=2.0, sfreq=256.0, n_channels=n_channels, rng_seed=0)
+    assert len(raw.ch_names) == n_channels
+    with pytest.raises(ValueError, match="32, 64, 128 or 256"):
+        simulate_nf_session(duration=2.0, sfreq=256.0, n_channels=48, rng_seed=0)
+
+
+@pytest.mark.slow
+def test_simulate_raw_writes_nothing_without_a_file_and_leaves_the_log_level(tmp_path, monkeypatch):
+    """Regression: it wrote data/simulated/ into the working directory, set MNE's
+    global log level, and warned about an average reference on every call."""
+    import logging
+    import warnings
+
+    monkeypatch.chdir(tmp_path)
+    level = logging.getLogger("mne").level
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        simulate_raw(
+            brain_label="bankssts-lh",
+            frequency=10.0,
+            amplitude=1.0,
+            duration=0.5,
+            gap_duration=1.0,
+            n_repetition=2,
+            start=0.0,
+            sfreq=128.0,
+            n_eeg_channels=32,
+            add_eog_artifacts=False,
+            verbose="ERROR",
+        )
+    assert not [w for w in caught if "average EEG reference" in str(w.message)]
+    assert list(tmp_path.iterdir()) == []
+    assert logging.getLogger("mne").level == level
+
+
+def test_simulate_raw_warns_when_epochs_overlap():
+    with pytest.warns(UserWarning, match="overlap"):
+        with pytest.raises(ValueError, match="data_type"):
+            simulate_raw(
+                brain_label="bankssts-lh",
+                frequency=10.0,
+                amplitude=1.0,
+                duration=2.0,
+                gap_duration=1.0,
+                n_repetition=3,
+                start=0.0,
+                data_type="fnirs",
+            )
+
+
+@pytest.mark.parametrize("n_channels", [128, 256])
+def test_simulate_nf_session_large_montages_have_alpha_and_blinks(n_channels):
+    """biosemi128/256 have no 10-20 names, so occipital and frontal channels
+    are chosen by position: alpha strongest at the back, blinks at the front."""
+    import logging
+
+    level = logging.getLogger("mne").level
+    raw, _ = simulate_nf_session(
+        duration=4.0, sfreq=256.0, n_channels=n_channels, n_blinks=4, rng_seed=0
+    )
+    assert logging.getLogger("mne").level == level  # MNE's log level untouched
+    pos = np.array([raw.info["chs"][i]["loc"][:3] for i in range(n_channels)])
+    alpha = raw.copy().filter(8, 12, verbose=False).get_data().std(axis=1)
+    blink = raw.copy().filter(None, 3, verbose=False).get_data().std(axis=1)
+    # The strongest channels: alpha behind the head's centre, blinks in front.
+    assert pos[np.argsort(alpha)[-8:], 1].max() < 0
+    assert pos[np.argsort(blink)[-4:], 1].min() > 0
