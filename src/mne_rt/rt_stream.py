@@ -64,6 +64,7 @@ from mne_rt._stats import ema_variance, zscore
 from mne_rt.combiners import GeometricMeanCombiner, ZScoredNormCombiner
 from mne_rt.decoding import RTDecode
 from mne_rt.modalities import EdgeValues, ModalityMixin
+from mne_rt.protocols._utils import evaluate_protocol, needs_two_values
 from mne_rt.tools import (
     _compute_inv_operator,
     create_blink_template,
@@ -2056,6 +2057,8 @@ class RTStream(ModalityMixin):
 
             The EMA is applied after z-score normalisation (if enabled) and
             before protocol evaluation, so protocols see the smoothed value.
+            A protocol's own ``smoothing`` counts the other way, as the
+            previous value's weight: 0.75 there is 0.25 here.
         display_smoothing : float, default 0.3
             Additional EMA factor applied **only** inside the live signal
             plot.  Does not affect stored ``nf_data`` or protocol evaluation.
@@ -2219,6 +2222,12 @@ class RTStream(ModalityMixin):
                 raise RuntimeError(
                     "Call fit_gedai() after baseline recording before starting a gedai session."
                 )
+            if not isinstance(self.gedai, AdaptiveMultibandGEDAIDenoiser):
+                # Single band: it removes the components with a blink's map,
+                # chosen once, as the fit does not change during the session.
+                _gedai_idx = self.gedai.find_artifact_components(
+                    self._blink_template_on_analysed("gedai"), 0.7
+                )[0]
         elif self.artifact_correction == "asr":
             if not hasattr(self, "asr") or self.asr is None:
                 raise RuntimeError(
@@ -2263,6 +2272,14 @@ class RTStream(ModalityMixin):
         # Validate protocol keys here, before the thread pool and the Qt windows
         # are created: raising once those exist would leave orphaned widgets on
         # screen and a live executor, since record_main has no teardown path.
+        for _proto in protocol.values() if isinstance(protocol, dict) else [protocol]:
+            if _proto is not None and needs_two_values(_proto):
+                raise ValueError(
+                    f"{type(_proto).__name__} evaluates two values at once (one band up, "
+                    "one down), but record_main gives a protocol one value per window. "
+                    "Give each band its own modality and protocol, or combine them with "
+                    "a combiner."
+                )
         if isinstance(protocol, dict):
             _valid_keys = mods + ([combined_name] if combiner is not None else [])
             for _key in protocol:
@@ -2852,7 +2869,7 @@ class RTStream(ModalityMixin):
                 if isinstance(self.gedai, AdaptiveMultibandGEDAIDenoiser):
                     data = self.gedai.update_and_denoise(data)
                 else:
-                    data = self.gedai.update_and_denoise(data, self.blink_template, threshold=0.7)
+                    data = self.gedai.denoise(data, _gedai_idx)
                 if estimate_delays:
                     _art_delays.append(time.time() - art_tic)
             elif self.artifact_correction == "asr":
@@ -3039,6 +3056,9 @@ class RTStream(ModalityMixin):
                     # hop wait guarantees is real.
                     _t_end = float(_ts[-1]) if _ts.size else 0.0
                     _win_dur = data.shape[1] / self._sfreq
+                    # For protocols that time themselves: None while the window's
+                    # time is unknown, so they fall back to their own clock.
+                    _t_proto = _t_end if _t_end > 0.0 else None
                     if _t_end > 0.0:
                         _onset = _t_end - (data.shape[1] - 1) / self._sfreq
                     else:
@@ -3136,7 +3156,7 @@ class RTStream(ModalityMixin):
                             # native units and must not meet a z-score threshold.
                             _m_warm = not zscore_normalize or _z_n[m] >= zscore_warmup
                             if _in_gate and _m_warm:
-                                _crossed, _mag = _proto_map[m].evaluate(nf_val)
+                                _crossed, _mag = evaluate_protocol(_proto_map[m], nf_val, _t_proto)
                                 reward_data[m].append(_mag if _crossed else 0.0)
                                 _crossed_map[m] = _crossed
                             else:
@@ -3176,7 +3196,9 @@ class RTStream(ModalityMixin):
                             _parts = _combiner_parts(combiner, _snap, mods)
                         nf_data[combined_name].append(_mixed)
                         if _warm and _in_gate and combined_name in _proto_map:
-                            _crossed, _mag = _proto_map[combined_name].evaluate(_mixed)
+                            _crossed, _mag = evaluate_protocol(
+                                _proto_map[combined_name], _mixed, _t_proto
+                            )
                             reward_data[combined_name].append(_mag if _crossed else 0.0)
                             _crossed_map[combined_name] = _crossed
                         elif combined_name in _proto_map:
@@ -4124,16 +4146,34 @@ class RTStream(ModalityMixin):
             n_components=n_components,
         )
 
-    def _orica_setup(self) -> np.ndarray:
-        """Fit ORICA on the baseline and return the blink template, both on the
-        analysed channels. Refused without a template, as ORICA would then
-        remove nothing or components picked by chance."""
+    def _filtered_baseline(self) -> np.ndarray:
+        """The baseline on the analysed channels, filtered as the session's
+        windows will be (causally, by the stream, with ``bandpass_freq``), so
+        what is fitted on it matches what it is applied to."""
+        baseline = self._baseline_data()
+        if self.bandpass_freq is None:
+            return baseline
+        return mne.filter.filter_data(
+            baseline,
+            float(self.raw_baseline.info["sfreq"]),
+            self.bandpass_freq[0],
+            self.bandpass_freq[1],
+            method="iir",
+            iir_params=dict(order=4, ftype="butter", output="sos"),
+            phase="forward",
+            verbose=False,
+        )
+
+    def _blink_template_on_analysed(self, method: str) -> np.ndarray:
+        """The blink template on the analysed channels, in their order; refused
+        without one, as ``method`` would then remove nothing or components
+        picked by chance."""
         template = getattr(self, "blink_template", None)
         if template is None:
             raise RuntimeError(
-                'artifact_correction="orica" needs a blink template: call '
+                f'artifact_correction="{method}" needs a blink template: call '
                 "get_blink_template() after record_baseline(). If it found no blink "
-                "component in the baseline, there is nothing for ORICA to remove."
+                f"component in the baseline, there is nothing for {method} to remove."
             )
         names = self._acquired_ch_names()
         template = np.asarray(template, dtype=float).ravel()
@@ -4145,12 +4185,20 @@ class RTStream(ModalityMixin):
                     f"The blink template has no value for the analysed channels {missing}; "
                     "leave them out with picks."
                 )
-            template = template[[list(t_names).index(ch) for ch in names]]
-        elif template.size != len(names):
+            return template[[list(t_names).index(ch) for ch in names]]
+        if template.size != len(names):
             raise RuntimeError(
                 f"The blink template has {template.size} values for {len(names)} analysed channels."
             )
-        baseline = self._baseline_data()
+        return template
+
+    def _orica_setup(self) -> np.ndarray:
+        """Fit ORICA on the baseline and return the blink template, both on the
+        analysed channels. Refused without a template, as ORICA would then
+        remove nothing or components picked by chance."""
+        template = self._blink_template_on_analysed("orica")
+        names = self._acquired_ch_names()
+        baseline = self._filtered_baseline()
         orica = getattr(self, "orica", None)
         if orica is None or orica.n_channels != len(names):
             # ICA needs about 20 n**2 samples for n sources: as many components
@@ -4342,7 +4390,7 @@ class RTStream(ModalityMixin):
         if multiband:
             self.gedai = AdaptiveMultibandGEDAIDenoiser(
                 n_channels=n_channels,
-                sfreq=self._sfreq,
+                sfreq=float(self.raw_baseline.info["sfreq"]),
                 wavelet_level=wavelet_level,
                 cycles_per_wavelet=cycles_per_wavelet,
                 shrinkage=shrinkage,
@@ -4362,12 +4410,12 @@ class RTStream(ModalityMixin):
 
         self.gedai = GEDAIDenoiser(n_channels=n_channels, shrinkage=shrinkage)
         if have_leadfield:
-            self.gedai.fit_from_leadfield(data=self._baseline_data(), leadfield=L)
+            self.gedai.fit_from_leadfield(data=self._filtered_baseline(), leadfield=L)
             logger.info("GEDAI fitted in leadfield mode (Ros et al., 2025).")
         else:
             self.gedai.fit_from_raw(
-                data=self._baseline_data(),
-                sfreq=self._sfreq,
+                data=self._filtered_baseline(),
+                sfreq=float(self.raw_baseline.info["sfreq"]),
                 band=band,
             )
             logger.info("GEDAI fitted in band-filter mode.")
@@ -4428,20 +4476,7 @@ class RTStream(ModalityMixin):
             raise RuntimeError("Run record_baseline() before calling fit_asr().")
 
         sfreq = float(self.raw_baseline.info["sfreq"])
-        baseline = self._baseline_data()
-        if self.bandpass_freq is not None:
-            # The session's windows are filtered (causally, by the stream):
-            # calibrate on the baseline filtered the same way.
-            baseline = mne.filter.filter_data(
-                baseline,
-                sfreq,
-                self.bandpass_freq[0],
-                self.bandpass_freq[1],
-                method="iir",
-                iir_params=dict(order=4, ftype="butter", output="sos"),
-                phase="forward",
-                verbose=False,
-            )
+        baseline = self._filtered_baseline()
         if self.bandpass_freq is None or self.bandpass_freq[0] is None:
             logger.warning(
                 "ASR expects high-pass filtered data: without bandpass_freq, slow "

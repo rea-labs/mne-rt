@@ -839,6 +839,28 @@ def test_protocol_validation_happens_before_resources_are_created(tmp_path, arra
     assert getattr(nf, "executor", None) is None
 
 
+@pytest.mark.parametrize("wrapped", [False, True])
+def test_a_two_value_protocol_is_refused_before_the_session(tmp_path, array_info, wrapped):
+    """Regression: MultiBandProtocol was accepted, then the session crashed on
+    its first window, as record_main gives a protocol one value."""
+    from mne_rt.protocols import MultiBandProtocol, ShamProtocol, ThresholdProtocol
+
+    proto = MultiBandProtocol(ThresholdProtocol(threshold=0.0), ThresholdProtocol(threshold=0.0))
+    if wrapped:
+        proto = ShamProtocol(proto)
+    nf = _make_rt_stream(tmp_path, montage="easycap-M1")
+    nf.connect_to_array(_make_array_data(array_info), array_info, n_repeat=np.inf)
+    with pytest.raises(ValueError, match="two values"):
+        nf.record_main(
+            duration=1.0,
+            modality="sensor_power",
+            protocol=proto,
+            show_raw_signal=False,
+            show_nf_signal=False,
+        )
+    assert getattr(nf, "executor", None) is None
+
+
 def test_protocol_keyed_by_unknown_modality_rejected(tmp_path, array_info):
     nf = _make_rt_stream(tmp_path, montage="easycap-M1")
     data = _make_array_data(array_info)
@@ -1276,6 +1298,27 @@ def test_orica_correction_refuses_what_it_cannot_do(tmp_path, array_info):
         nf.blink_template_ch_names = names
         with pytest.raises(RuntimeError, match="record a longer one"):
             nf.record_main(**kwargs)
+    finally:
+        nf.disconnect()
+
+
+def test_gedai_correction_refuses_a_session_without_a_blink_template(tmp_path, array_info):
+    """Regression: single-band GEDAI read ``blink_template`` on the first window,
+    failing mid-session without one; it is refused before the session."""
+    nf = _make_rt_stream(tmp_path, artifact_correction="gedai")
+    data = _make_array_data(array_info, duration=10.0)
+    try:
+        nf.connect_to_array(data, array_info, n_repeat=np.inf)
+        nf.record_baseline(baseline_duration=2.0, winsize=0.5)
+        nf.fit_gedai(band=(8.0, 13.0), use_leadfield=False)
+        with pytest.raises(RuntimeError, match="gedai.*get_blink_template"):
+            nf.record_main(
+                duration=2.0,
+                modality="sensor_power",
+                show_raw_signal=False,
+                show_nf_signal=False,
+                save_tsv=False,
+            )
     finally:
         nf.disconnect()
 

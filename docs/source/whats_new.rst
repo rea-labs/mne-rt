@@ -44,6 +44,24 @@ Enhancements
 Bug fixes
 ^^^^^^^^^
 
+- :class:`~mne_rt.tools.BadChannelDetector` compares channels within their type,
+  so MEG channels are no longer flat at EEG's threshold or scored against EEG.
+- Single-band ``artifact_correction="gedai"`` is refused without a blink template
+  instead of failing on the first window, and single-band ``fit_gedai`` and ORICA
+  calibrate on the baseline filtered as the session's windows are.
+- :meth:`~mne_rt.RTStream.fit_gedai` works right after the baseline, ORICA without
+  online whitening keeps the signal's mean, and RawPlot's LMS gets the sampling rate.
+- :class:`~mne_rt.protocols.UpDownStaircaseProtocol`'s defaults settled near 30 %
+  success, not the documented 70.7 %; they are now 2 successes to harden and 1
+  failure to ease.
+- :class:`~mne_rt.protocols.ShamProtocol` rewarded sham windows less often until its
+  pool filled, and could return the window's own result; it now draws from past
+  windows only.
+- :class:`~mne_rt.protocols.OperantProtocol`'s interval schedules follow the stream's
+  clock in :meth:`~mne_rt.RTStream.record_main`, so replays get the same intervals.
+- :meth:`~mne_rt.RTStream.record_main` refuses a
+  :class:`~mne_rt.protocols.MultiBandProtocol`, which it cannot feed, rather than
+  failing on the first window.
 - ASR removed little: it zeroed the calibration's fixed components above a
   threshold, so an artifact with a new map spread below it on each, and 96 % of a
   movement artifact stayed. It now finds each window's own artifact directions and
@@ -103,6 +121,11 @@ Bug fixes
 API changes
 ^^^^^^^^^^^
 
+- :meth:`~mne_rt.tools.GEDAIDenoiser.find_noise_components` is deprecated: GEDAIDenoiser
+  removes components matching an artifact map, as RawPlot's GEDAI option now does.
+- :class:`~mne_rt.protocols.UpDownStaircaseProtocol` defaults to ``n_up=2,
+  n_down=1``, and :class:`~mne_rt.protocols.OperantProtocol` and
+  :class:`~mne_rt.protocols.ShamProtocol` take the window's time as ``t``.
 - :class:`~mne_rt.tools.ASRDenoiser` and :meth:`~mne_rt.RTStream.fit_asr` default
   to ``cutoff=20`` (was 5, which now changes most clean windows), and
   :class:`~mne_rt.tools.ASRDenoiser` has ``max_dims`` and ``window_len_``.
@@ -133,8 +156,10 @@ Documentation
 - **Tutorials**, as MNE's: short lessons that run on simulated data, starting
   with an :ref:`introduction <tut-overview>` that replaces the User Guide, and
   :ref:`real-time features <sphx_glr_auto_tutorials_features>`, each modality
-  shown on a signal made to move it, and :ref:`feedback protocols
-  <sphx_glr_auto_tutorials_protocols>`. The examples are grouped by topic, each
+  shown on a signal made to move it, :ref:`feedback protocols
+  <sphx_glr_auto_tutorials_protocols>`, :ref:`artifact correction
+  <sphx_glr_auto_tutorials_artifacts>` and :ref:`decoding
+  <sphx_glr_auto_tutorials_decoding>`. The examples are grouped by topic, each
   card showing its figure; old links still work.
 - The viewer videos are recorded again as 40-second tours of each viewer, 48 MB
   in all rather than 205, with a new one for

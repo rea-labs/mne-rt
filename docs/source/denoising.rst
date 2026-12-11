@@ -3,11 +3,11 @@
 Artifact Correction
 ===================
 
-MNE-RT provides five real-time artifact correction methods that can be selected
-via :class:`~mne_rt.RTStream` (``artifact_correction=`` parameter) or the
-:doc:`CLI <cli>` (``--artifact-correction``).  All methods expose a common
-``fit`` / ``transform`` interface and operate sample-by-sample (or
-chunk-by-chunk) during the closed-loop session.
+This page is the reference for the artifact correction methods, selected with
+``artifact_correction=`` on :class:`~mne_rt.RTStream` or ``--artifact-correction``
+on the :doc:`command line <cli>`. The tutorials show them at work on simulated
+artifacts: :ref:`bad channels and windows <tut-bad-channels-windows>`,
+:ref:`eye blinks <tut-eye-blinks>` and :ref:`bursts <tut-bursts-asr>`.
 
 .. contents:: Methods
    :local:
@@ -192,17 +192,22 @@ in **descending** order:
 * **Small** :math:`\lambda_k` — low band/broadband ratio → **non-brain**
   (broadband, artifact-like).
 
-**Artifact isolation.** :meth:`~mne_rt.tools.GEDAIDenoiser.find_noise_components`
-returns the :math:`n_\text{noise}` components with the **smallest** eigenvalues
-(least band-specific), which are then zeroed before back-projection:
+**Artifact isolation.** :class:`~mne_rt.tools.GEDAIDenoiser` removes the
+components whose activation pattern matches a known artifact map, a blink
+template in a session (:meth:`~mne_rt.tools.GEDAIDenoiser.find_artifact_components`),
+and back-projects the rest:
 
 .. math::
 
-   \hat{\mathbf{X}} = \mathbf{W}_{\text{brain}}\,
-   \mathbf{W}_{\text{brain}}^\dagger\, \mathbf{X}
+   \hat{\mathbf{X}} = \mathbf{A}_{\text{kept}}\,\mathbf{W}_{\text{kept}}^\top \mathbf{X}
 
-where :math:`\mathbf{W}_{\text{brain}}` is the subset of :math:`\mathbf{W}`
-with the largest eigenvalues (brain-like directions retained).
+On simulated blinks, fitted in the alpha band (8-13 Hz), it leaves about 13 %
+of them. A broad band matches many components to the template, and removes
+brain activity with them. Removing the components with the smallest or largest
+eigenvalues (:meth:`~mne_rt.tools.GEDAIDenoiser.find_noise_components`) is
+deprecated: those are fixed at calibration, so they miss artifacts that come
+later, and remove brain activity. The published, per-window GEDAI is the
+delayed Haar multiband mode below, from the ``gedai`` package.
 
 **Leadfield incorporation.** When a forward model is available
 (:meth:`~mne_rt.tools.GEDAIDenoiser.fit_from_leadfield`), GEDAI replaces
