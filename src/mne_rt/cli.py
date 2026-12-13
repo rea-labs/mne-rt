@@ -50,6 +50,11 @@ if not _say.handlers:
 _say.setLevel(logging.INFO)
 
 
+def _viewers(**shown: bool) -> list[str]:
+    """record_main's ``viewers`` from the command's show/hide flags."""
+    return [name for name, on in shown.items() if on]
+
+
 # Top-level parser
 
 
@@ -920,10 +925,13 @@ def _cmd_demo(args) -> None:
     _pkg_root = Path(__file__).parent.parent.parent  # repo root
     fname_sim = _pkg_root / "data" / "simulated" / "pericalcarine-lh_10Hz_1-raw.fif"
     if not fname_sim.is_file():
-        raise FileNotFoundError(
-            f"Demo simulation file not found: {fname_sim}\n"
-            "Re-run from the MNE-RT repository root or reinstall the package."
-        )
+        # A pip install ships no recordings: simulate one (sensor space, no download).
+        from mne_rt.tools import simulate_nf_session
+
+        raw = simulate_nf_session(duration=300.0, rng_seed=0, verbose=False)[0]
+        fname_sim = tmp / "demo-raw.fif"
+        raw.save(fname_sim, verbose=False)
+        _say.info("No bundled recording here; using a simulated one.")
 
     # Resolve FreeSurfer subjects directory: explicit arg -> env vars -> known paths
     subjects_fs_dir = getattr(args, "subjects_fs_dir", None)
@@ -980,12 +988,9 @@ def _cmd_demo(args) -> None:
         modality=args.modality,
         winsize=args.winsize,
         signal_smoothing=args.smoothing,
-        show_nf_signal=not args.no_nf,
-        show_raw_signal=not args.no_raw,
-        show_topo=show_topo,
-        show_brain_activation=show_brain,
-        brain_surf=getattr(args, "surf", "inflated"),
-        save_raw=do_save,
+        viewers=_viewers(nf=not args.no_nf, raw=not args.no_raw, topo=show_topo, brain=show_brain),
+        viewer_options={"brain": {"surf": getattr(args, "surf", "inflated")}},
+        save=("tsv", "raw") if do_save else ("tsv",),
         protocol=protocol,
         verbose=args.verbose,
     )
@@ -1270,10 +1275,8 @@ def _cmd_demo_decode(args) -> None:
         duration=duration,
         modality=["decode"],
         winsize=args.winsize,
-        show_nf_signal=not args.no_nf,
-        show_raw_signal=False,
-        show_topo=False,
-        save_raw=not args.no_save,
+        viewers=_viewers(nf=not args.no_nf),
+        save=("tsv",) if args.no_save else ("tsv", "raw"),
         verbose=args.verbose,
     )
 
@@ -1529,14 +1532,15 @@ def _cmd_run(args) -> None:
             modality=args.modality,
             winsize=args.winsize,
             signal_smoothing=args.smoothing,
-            show_nf_signal=not args.no_nf,
-            show_raw_signal=not args.no_raw,
-            show_topo=args.topomap,
-            show_brain_activation=args.brain,
-            brain_surf=args.surf,
-            show_connectivity=args.connectivity,
-            osc_sender=osc_sender,
-            lsl_sender=lsl_sender,
+            viewers=_viewers(
+                nf=not args.no_nf,
+                raw=not args.no_raw,
+                topo=args.topomap,
+                brain=args.brain,
+                connectivity=args.connectivity,
+            ),
+            viewer_options={"brain": {"surf": args.surf}},
+            outputs=[s for s in (osc_sender, lsl_sender) if s is not None],
             protocol=protocol,
             verbose=args.verbose,
         )

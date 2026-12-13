@@ -13,6 +13,12 @@ Version 1.4.0
 Enhancements
 ^^^^^^^^^^^^
 
+- **Bad channels and windows in a session.** :meth:`~mne_rt.RTStream.find_bad_channels`
+  leaves channels found bad on the baseline out of the session, and ``record_main``'s
+  ``track`` takes ``"bad_windows"`` (windows outside a Riemannian potato get no
+  feedback and are saved as ``n/a``) and ``"bad_channels"`` (channels going bad are
+  reported). Missing values are now written as ``null`` in the JSON and ``n/a`` in
+  the TSV.
 - **Each condition's evoked response on the brain.**
   :class:`~mne_rt.viz.EvokedBrainPlot` draws each condition's average from
   :class:`~mne_rt.RTEpochs` through an inverse operator, exactly as
@@ -134,6 +140,10 @@ Bug fixes
 API changes
 ^^^^^^^^^^^
 
+- :meth:`~mne_rt.RTStream.record_main` groups its options: ``viewers`` and
+  ``viewer_options``, ``normalize``, ``track``, ``outputs`` and ``save`` replace 24
+  separate parameters, which still work with a FutureWarning until 1.5. Parameters
+  after ``winsize`` are keyword-only.
 - ``mne-rt`` commands report through a logger rather than ``print``, silenced with
   ``--verbose ERROR``; the ``fit`` methods of ASR, ORICA and LMS take ``verbose=``.
 - ``hjorth`` reports complexity, or mobility in Hz with ``measure="mobility"``, rather
@@ -170,7 +180,11 @@ Documentation
 - **A version switcher.** The documentation is published for each version, as
   MNE's is: ``stable/``, ``dev/`` and one folder per release.
 - A new front page: short, with a card per area over a loop of its viewer, and
-  logos that suit both light and dark mode.
+  logos that suit both light and dark mode. On hover, a card's loop comes into view
+  and zooms in, with a one-line summary over it.
+- :doc:`get_started`: from installing MNE-RT to a first session and its saved
+  results, in five steps, linked from the front page. ``mne-rt demo`` now runs
+  after a pip install too, on a simulated recording.
 - **Tutorials**, as MNE's: short lessons that run on simulated data, starting
   with an :ref:`introduction <tut-overview>` that replaces the User Guide, and
   :ref:`real-time features <sphx_glr_auto_tutorials_features>`, each modality
