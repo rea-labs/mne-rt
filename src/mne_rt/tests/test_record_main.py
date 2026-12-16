@@ -946,6 +946,12 @@ def test_per_instance_delays_are_recorded(tmp_path, array_info):
     )
     assert set(nf.method_delays) == {"sensor_power@alpha", "sensor_power@theta"}
     assert all(v for v in nf.method_delays.values())
+    read = np.asarray(nf.latencies["sample_to_read"])
+    out = np.asarray(nf.latencies["sample_to_output"])
+    assert read.size and read.size == out.size  # every window was sent
+    # An array's samples are stamped on its nominal grid, which can run ahead of
+    # the clock under load: ages can be slightly negative here, not on a device.
+    assert np.all(np.isfinite(read)) and np.all(out >= read)
 
 
 def _zscored_session(tmp_path, array_info, **kwargs):
@@ -1413,3 +1419,107 @@ def test_each_failing_output_is_reported(tmp_path, array_info, monkeypatch):
     assert sorted(failures) == ["OSC send to a failed; continuing without it."] + [
         "OSC send to b failed; continuing without it."
     ]
+
+
+def test_the_psd_viewer_gets_the_windows_the_band_and_the_baseline(tmp_path, monkeypatch):
+    import mne
+
+    pushed, made = [], []
+
+    class _Spy(viz.PSDPlot):
+        def __init__(self, *a, **k):
+            super().__init__(*a, **k)
+            made.append(self)
+
+        def push(self, data):
+            pushed.append(np.shape(data))
+            super().push(data)
+
+    monkeypatch.setattr(viz, "PSDPlot", _Spy)
+    info = mne.create_info(["Fp1", "Fp2", "C3", "C4"], 256.0, "eeg")
+    nf = _make_rt_stream(tmp_path, montage="easycap-M1")
+    nf.connect_to_array(_make_array_data(info, duration=20.0), info, n_repeat=np.inf)
+    try:
+        nf.record_baseline(baseline_duration=4)
+        nf.record_main(
+            duration=2.0,
+            winsize=1.0,
+            modality="sensor_power",
+            modality_params={"sensor_power": {"frange": [9, 12]}},
+            viewers=["psd"],
+        )
+    finally:
+        nf.save()
+    (plot,) = made
+    assert plot._band == (9.0, 12.0)
+    assert plot._base is not None
+    assert pushed and all(s == (4, 256) for s in pushed)
+
+
+@pytest.mark.parametrize(
+    "ch_type, options, match",
+    [("misc", {}, "needs EEG"), ("eeg", {"fmin": 140.0, "fmax": 150.0}, "Nyquist")],
+)
+def test_the_psd_viewer_is_refused_before_any_window(
+    tmp_path, monkeypatch, ch_type, options, match
+):
+    import mne
+
+    opened = []
+    monkeypatch.setattr(viz.NFPlot, "show", lambda self: opened.append("nf"))
+    info = mne.create_info(["C3", "C4"], 256.0, ch_type)
+    nf = _make_rt_stream(tmp_path, montage=None)
+    nf.connect_to_array(_make_array_data(info, duration=5.0), info, n_repeat=np.inf)
+    try:
+        with pytest.raises(ValueError, match=match):
+            nf.record_main(
+                duration=1.0,
+                winsize=0.5,
+                modality="sensor_power",
+                viewers=["nf", "psd"],
+                viewer_options={"psd": options},
+            )
+    finally:
+        nf._disconnect()
+    assert opened == []
+
+
+@pytest.mark.real_time
+def test_latency_on_a_live_stream_is_measured_and_saved(tmp_path, short_mock_fif):
+    """On a mock LSL stream the samples are stamped when pushed, so these are
+    real ages: small next to the hop on an unloaded machine."""
+    import json
+
+    nf = _make_rt_stream(tmp_path, montage=None)
+    try:
+        nf.connect_to_lsl(mock_lsl=True, fname=str(short_mock_fif), timeout=15.0)
+        nf.record_main(
+            duration=5.0, modality="sensor_power", winsize=1.0, viewers=[], estimate_delays=True
+        )
+    finally:
+        saved = nf.save()
+    out = np.asarray(nf.latencies["sample_to_output"])
+    assert out.size >= 5
+    assert np.median(out) < 0.25  # chunks of 10 samples at 256 Hz, plus the loop
+    latency = json.loads(saved["delays"].read_text())["latency"]
+    assert latency["sample_to_output"]["n"] == out.size
+
+
+def test_latency_is_not_measured_across_unsynchronised_clocks(tmp_path, short_mock_fif):
+    """A live stream without clocksync may be stamped on another machine's clock."""
+    import uuid
+
+    from mne_lsl.player import PlayerLSL
+
+    name = f"latency-{uuid.uuid4().hex[:8]}"
+    player = PlayerLSL(short_mock_fif, chunk_size=10, name=name, source_id=name).start()
+    nf = _make_rt_stream(tmp_path, montage=None)
+    try:
+        nf.connect_to_lsl(stream_name=name, timeout=15.0)
+        nf.record_main(
+            duration=2.0, modality="sensor_power", winsize=1.0, viewers=[], estimate_delays=True
+        )
+    finally:
+        nf.save()
+        player.stop()
+    assert nf.latencies == {"sample_to_read": [], "sample_to_output": []}
