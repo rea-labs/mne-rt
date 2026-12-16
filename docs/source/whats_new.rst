@@ -13,6 +13,15 @@ Version 1.4.0
 Enhancements
 ^^^^^^^^^^^^
 
+- ``mne-rt run`` takes markers (``--marker-stream``, ``--mock-markers``, ``--marker-id``),
+  ``--gate``, and ``--calibrate`` to fit and check a decoder before a decode session.
+- :meth:`~mne_rt.RTStream.connect_mock_markers` uses a replayed recording's annotations
+  as the session's markers (bad spans left out), so windows are labelled and calibration
+  epochs cut by them.
+- **Calibrating a decoder in the session.** :meth:`~mne_rt.RTStream.record_calibration`
+  cuts a cued run into labelled epochs and :meth:`~mne_rt.RTStream.fit_decoder` fits,
+  cross-validates and attaches a decoder; :func:`mne_rt.viz.check_decoder` shows the
+  result with buttons to start feedback or calibrate again.
 - **Bad channels and windows in a session.** :meth:`~mne_rt.RTStream.find_bad_channels`
   leaves channels found bad on the baseline out of the session, and ``record_main``'s
   ``track`` takes ``"bad_windows"`` (windows outside a Riemannian potato get no
@@ -50,6 +59,10 @@ Enhancements
 Bug fixes
 ^^^^^^^^^
 
+- The baseline that ASR, GEDAI, ORICA and the bad-channel and bad-window detectors are
+  fitted on is filtered exactly as the session's windows are: notch included, without a
+  start-up transient, and not twice when recorded after a session. ``notch_freq`` accepts
+  any sequence, such as a tuple or an array.
 - :meth:`~mne_rt.RTStream.fit_gedai` warns when multiband GEDAI is used with a session
   filter narrower than 4-30 Hz, where its calibration was not checked.
 - :func:`~mne_rt.tools.simulate_nf_session` with 128 or 256 channels puts alpha at the
@@ -183,11 +196,16 @@ API changes
 Documentation
 ^^^^^^^^^^^^^
 
+- An example on coherence and volume conduction: ``coh`` and ``imcoh`` side by side on a
+  stream whose coupling changes from none to a shared source to a delayed interaction.
 - **A version switcher.** The documentation is published for each version, as
   MNE's is: ``stable/``, ``dev/`` and one folder per release.
 - A new front page: short, with a card per area over a loop of its viewer, and
   logos that suit both light and dark mode. On hover, a card's loop comes into view
   and zooms in, with a one-line summary over it.
+- The tutorials' and examples' cards: short titles, one picture each drawn in the
+  site's colours for light and dark mode (``docs/make_thumbnails.py``), and the
+  front page's zoom and one-line summary on hover.
 - :doc:`get_started`: from installing MNE-RT to a first session and its saved
   results, in five steps, linked from the front page. ``mne-rt demo`` now runs
   after a pip install too, on a simulated recording.
