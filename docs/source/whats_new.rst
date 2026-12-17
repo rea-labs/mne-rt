@@ -13,6 +13,11 @@ Version 1.4.0
 Enhancements
 ^^^^^^^^^^^^
 
+- :class:`~mne_rt.viz.SpectrogramPlot` shows power over time and frequency, scrolling, in dB or as the
+  change from the baseline's (``viewers=[..., "spectrogram"]``, ``mne-rt run --spectrogram``).
+- :class:`~mne_rt.viz.OperatorPanel` is the experimenter's window during a session: its state, each
+  channel's signal quality, and controls to pause the feedback, mark events, add notes and end it
+  (``viewers=[..., "operator"]``, ``mne-rt run --operator``); paused windows get a ``paused`` column.
 - :class:`~mne_rt.viz.PSDPlot` shows each window's power spectrum over the baseline's, averaged
   and for each channel clicked on a scalp map, with the range, band and smoothing set live and each peak read out (``viewers=[..., "psd"]``, ``mne-rt run --psd``).
 - ``record_main(estimate_delays=True)`` measures each window's end-to-end latency in
@@ -203,6 +208,9 @@ API changes
 Documentation
 ^^^^^^^^^^^^^
 
+- The :ref:`latency` page shows the distribution of the loop's latency for each chunk size and
+  channel count, and each feature method's compute time, source space included, drawn by
+  ``benchmarks/latency.py --plot``.
 - An example on coherence and volume conduction: ``coh`` and ``imcoh`` side by side on a
   stream whose coupling changes from none to a shared source to a delayed interaction.
 - **A version switcher.** The documentation is published for each version, as
