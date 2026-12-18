@@ -66,7 +66,7 @@ from mne_rt._stats import ema_variance, zscore
 from mne_rt.combiners import GeometricMeanCombiner, ZScoredNormCombiner
 from mne_rt.decoding import RTDecode
 from mne_rt.modalities import EdgeValues, ModalityMixin
-from mne_rt.protocols._utils import evaluate_protocol, needs_two_values
+from mne_rt.protocols._utils import evaluate_protocol, judged_threshold, needs_two_values
 from mne_rt.tools import (
     _compute_inv_operator,
     create_blink_template,
@@ -514,6 +514,36 @@ def _make_demo_raw_fif(
     return fif_path
 
 
+def _notch_band(freq: float) -> tuple[float, float]:
+    """A notch as StreamLSL.notch_filter designs it: a band-stop of width f / 200
+    plus a 1 Hz transition, as ``(l_freq, h_freq)`` with ``l_freq > h_freq``."""
+    return (freq + freq / 400 + 0.5, freq - freq / 400 - 0.5)
+
+
+def _filter_causal(data: np.ndarray, sfreq: float, bands: list) -> np.ndarray:
+    """``data`` (channels, times) through each ``(l_freq, h_freq)`` in turn, as
+    StreamLSL.filter does: 4th-order Butterworth, forward only, each started at
+    the data's level so it opens without a step."""
+    start = data[:, : max(1, int(0.1 * sfreq))].mean(axis=1)
+    for l_freq, h_freq in bands:
+        if l_freq is None and h_freq is None:
+            continue
+        sos = mne.filter.create_filter(
+            None,
+            sfreq,
+            l_freq,
+            h_freq,
+            method="iir",
+            iir_params=dict(order=4, ftype="butter", output="sos"),
+            phase="forward",
+            verbose=False,
+        )["sos"]
+        zi = sosfilt_zi(sos)[:, np.newaxis, :] * start[np.newaxis, :, np.newaxis]
+        data, _ = sosfilt(sos, data, zi=zi, axis=-1)
+        start = data[:, : max(1, int(0.1 * sfreq))].mean(axis=1)
+    return data
+
+
 class ArrayStream:
     """Simulate a live LSL stream from an in-memory numpy array.
 
@@ -543,15 +573,16 @@ class ArrayStream:
 
     Notes
     -----
-    Because the entire recording is already available in memory,
-    :meth:`filter` and :meth:`notch_filter` apply a single zero-phase FIR
-    pass over the whole array (via :func:`mne.filter.filter_data` /
-    :func:`mne.filter.notch_filter`) rather than a causal online filter —
-    there is no "future data" constraint to respect as there would be for a
-    genuinely live stream. If called while already streaming (as
+    :meth:`filter` and :meth:`notch_filter` filter the whole array at once, but
+    causally, with the filters :class:`mne_lsl.stream.StreamLSL` applies to a
+    live stream (4th-order Butterworth, forward only): a simulated session has
+    the delay a live one has. If called while already streaming (as
     :meth:`~mne_rt.RTStream.record_main` does), samples already pushed into
     the ring buffer stay unfiltered until they age out — the buffer is fully
     refreshed, and the transient gone, within one ``bufsize`` window.
+
+    .. versionchanged:: 1.4.0
+       Causal, as a live stream's; the array was filtered zero-phase before.
 
     If ``n_repeat`` is exhausted before the caller stops requesting data,
     streaming simply stops advancing: :attr:`n_new_samples` stays at 0 and
@@ -755,25 +786,24 @@ class ArrayStream:
         return self
 
     def filter(self, l_freq: Optional[float], h_freq: Optional[float]) -> "ArrayStream":
-        """Zero-phase FIR band-pass over the entire underlying array.
+        """Band-pass the entire underlying array as a live stream would, causally.
 
         Computed outside the buffer lock so the acquisition thread is only
         blocked for the final (near-instant) reference swap, not the full
         filtering pass.
         """
-        filtered = mne.filter.filter_data(
-            self._source, self._info["sfreq"], l_freq, h_freq, verbose=False
-        )
+        filtered = _filter_causal(self._source, self._info["sfreq"], [(l_freq, h_freq)])
         with self._lock:
             self._source = filtered
         return self
 
     def notch_filter(self, freqs: Union[float, list]) -> "ArrayStream":
-        """Zero-phase FIR notch filter over the entire underlying array.
+        """Notch the entire underlying array as a live stream would, causally.
 
         See :meth:`filter` for why the computation happens outside the lock.
         """
-        filtered = mne.filter.notch_filter(self._source, self._info["sfreq"], freqs, verbose=False)
+        bands = [_notch_band(float(f)) for f in np.atleast_1d(freqs)]
+        filtered = _filter_causal(self._source, self._info["sfreq"], bands)
         with self._lock:
             self._source = filtered
         return self
@@ -3395,6 +3425,8 @@ class RTStream(ModalityMixin):
         else:
             _proto_map = {mods[0]: protocol}
         reward_data: dict[str, list] = {m: [] for m in _proto_map}
+        # The level each protocol judged the window against, NaN where it did not.
+        threshold_data: dict[str, list] = {m: [] for m in _proto_map}
 
         # Delay accumulators live in the thread, assigned to self when done
         _acq_delays: list[float] = []
@@ -3412,6 +3444,13 @@ class RTStream(ModalityMixin):
             or (isinstance(_flags, (list, tuple)) and "clocksync" in _flags)
         )
         _track_latency = estimate_delays and _same_clock
+        # mne-lsl's player pushes each chunk when it starts and stamps its last
+        # sample one chunk ahead, where an amplifier pushes it once that sample
+        # exists: without this, ages on a mock stream read a chunk too short.
+        _player = getattr(self, "_mock_player", None)
+        _stamp_lead = (
+            float(_player.chunk_size) / float(_player.info["sfreq"]) if _player is not None else 0.0
+        )
         if estimate_delays and not _same_clock:
             logger.warning(
                 "The stream was connected without clocksync, so its timestamps may be "
@@ -3669,11 +3708,19 @@ class RTStream(ModalityMixin):
         _abandoned = threading.Event()
         # Holds the KeyboardInterrupt that ended a headless run early, if any.
         _interrupted: list[BaseException] = []
+        # The recording, once: each window's samples the one before did not have
+        # (windows overlap), and the stream time of the first of them.
         _raw_chunks: list[np.ndarray] = []
+        _raw_starts: list[float] = []
+        _raw_ends: list[float] = []  # the stream time of each piece's last sample
+        _clock_back_warned = [False]
+        _t_prev_read: list = [None]  # the last window's read, on the session clock
         # What the loop appends to per window. A failed window is rolled back, so a
         # failed run saves whole windows only.
         _window_lists = [
             _raw_chunks,
+            _raw_starts,
+            _raw_ends,
             _acq_delays,
             _lat_read,
             _lat_out,
@@ -3690,6 +3737,7 @@ class RTStream(ModalityMixin):
             _snr_data,
             *nf_data.values(),
             *reward_data.values(),
+            *threshold_data.values(),
             *_meth_delays.values(),
         ]
         _window_counters = [
@@ -3762,7 +3810,25 @@ class RTStream(ModalityMixin):
                     tic = time.time()
                     # One fetch for the analysis and the displays: a second get_data would reset
                     # the count the raw feed reads and drop samples from the viewer.
-                    _win_all, _ts = self._read_window(winsize, all_channels=True)
+                    _block, _ts_block = self._read_window(winsize, all_channels=True)
+                    _gedai_last = None if _causal_gedai is None else _causal_gedai.last_timestamp
+                    if (
+                        _gedai_last is not None
+                        and _ts_block.size
+                        and _ts_block[0] > _gedai_last + 1.5 / self._sfreq
+                    ):
+                        # Causal GEDAI needs every sample once: after a hop that ran longer
+                        # than a window, read back to the last it cleaned. Both times are
+                        # the stream's, so this holds without clock synchronisation.
+                        _back = _ts_block[-1] - _gedai_last + 2.0 / self._sfreq
+                        _bufsize = float(getattr(self, "bufsize", 0) or winsize)
+                        _block, _ts_block = self._read_window(
+                            min(_back, _bufsize), all_channels=True
+                        )
+                    _win_all, _ts = (
+                        _block[:, -self.window_size_s :],
+                        _ts_block[-self.window_size_s :],
+                    )
                     _t_read = _now()
                     data = _win_all[_pick_rows]
                     if raw_queue is not None:
@@ -3790,7 +3856,7 @@ class RTStream(ModalityMixin):
                     _gedai_clean = None
                     if _causal_gedai is not None:
                         art_tic = time.time()
-                        corrected = _causal_gedai.update(data, _ts)
+                        corrected = _causal_gedai.update(_block[_pick_rows], _ts_block)
                         if corrected is None:
                             continue
                         _gedai_clean, data, _ts = corrected
@@ -3884,7 +3950,40 @@ class RTStream(ModalityMixin):
                         _n_artifact_windows[0] += _flagged
                         _win_artifact.append(int(_flagged))
 
-                    _raw_chunks.append(data.copy())
+                    # The samples no window before kept, from what was kept rather
+                    # than state of its own: a window rolled back takes its samples
+                    # with it, and the next one has them. A zero timestamp is the
+                    # buffer not yet filled, not a sample.
+                    if _ts.size == data.shape[1]:
+                        _keep = _ts > 0
+                        _last = next((e for e in reversed(_raw_ends) if np.isfinite(e)), None)
+                        if _last is not None and _ts[-1] < _last - 0.5 / self._sfreq:
+                            # The stream's clock went back (a sender restarted): no
+                            # stream time tells new from seen. The session's clock
+                            # does: what arrived since the last read, a hop at least.
+                            if not _clock_back_warned[0]:
+                                _clock_back_warned[0] = True
+                                logger.warning(
+                                    "The stream's timestamps went back %.2f s; the saved raw "
+                                    "file continues from there.",
+                                    _last - _ts[-1],
+                                )
+                            _n_new = max(1, self.window_size_s // 2)
+                            if _t_prev_read[0] is not None:
+                                _since = (_t_read - _t_prev_read[0]) * self._sfreq
+                                _n_new = max(_n_new, int(round(_since)))
+                            _keep[: -min(_n_new, _keep.size)] = False
+                        elif _last is not None:
+                            _keep &= _ts > _last + 0.5 / self._sfreq
+                        _raw_chunks.append(data[:, _keep].copy())
+                        _t_prev_read[0] = _t_read
+                        _kept_ts = _ts[_keep]
+                        _raw_starts.append(float(_kept_ts[0]) if _kept_ts.size else float("nan"))
+                        _raw_ends.append(float(_kept_ts[-1]) if _kept_ts.size else float("nan"))
+                    else:  # no times: a hop's worth, as the windows advance by one
+                        _raw_chunks.append(data[:, -max(1, self.window_size_s // 2) :].copy())
+                        _raw_starts.append(float("nan"))
+                        _raw_ends.append(float("nan"))
                     if _channel_detector is not None:
                         _found = _channel_detector.update(data)
                         # A score over less than a full history is one window's verdict:
@@ -3908,6 +4007,7 @@ class RTStream(ModalityMixin):
                         _win_rejected.append(int(_rejected))
                         _n_rejected[0] += _rejected
 
+                    _crossed_map: dict = {}  # the protocols that judged this window
                     if _rejected:
                         # Nothing computed, sent or learned from: NaN keeps every series one
                         # value per window, and the files write it as n/a.
@@ -3925,20 +4025,30 @@ class RTStream(ModalityMixin):
                         if track_snr:
                             from mne_rt.tools import compute_bandpower
 
-                            _sig = compute_bandpower(data, self._sfreq, _snr_frange, method="welch")
-                            _all = compute_bandpower(
-                                data, self._sfreq, (0.5, self._sfreq / 2 - 1), method="welch"
-                            )
-                            _noise = _all.mean() - _sig.mean()
-                            _snr_data.append(
-                                float(10.0 * np.log10(_sig.mean() / (abs(_noise) + 1e-300)))
-                            )
+                            # Each channel's share of its own power; a flat channel has
+                            # none (0/0), so it is left out rather than make it n/a.
+                            with np.errstate(invalid="ignore", divide="ignore"):
+                                _sig = compute_bandpower(
+                                    data, self._sfreq, _snr_frange, method="welch"
+                                )
+                                _all = compute_bandpower(
+                                    data, self._sfreq, (0.5, self._sfreq / 2 - 1), method="welch"
+                                )
+                            _live = np.isfinite(_sig) & np.isfinite(_all)
+                            if _live.any():
+                                _noise = _all[_live].mean() - _sig[_live].mean()
+                                _snr_data.append(
+                                    float(
+                                        10.0 * np.log10(_sig[_live].mean() / (abs(_noise) + 1e-300))
+                                    )
+                                )
+                            else:
+                                _snr_data.append(float("nan"))
 
                         futures = [
                             self.executor.submit(nf_fns[i], data, **precomps[i])
                             for i in range(len(specs))
                         ]
-                        _crossed_map: dict = {}
                         _conn_snap: dict = {}
                         for m, fut in zip(mods, futures):
                             nf_val, m_delay = fut.result()
@@ -4013,16 +4123,22 @@ class RTStream(ModalityMixin):
                                 reward_data[combined_name].append(0.0)
 
                         _vals = [nf_data[m][-1] for m in _display_mods]
+                        # The live line shows the level the next window must beat; the
+                        # history keeps the one each window was judged against.
                         _threshs = [
                             getattr(_proto_map[m], "current_threshold", None)
                             if m in _proto_map
                             else None
                             for m in _display_mods
                         ]
+                        _judged = [
+                            judged_threshold(_proto_map[m]) if m in _crossed_map else None
+                            for m in _display_mods
+                        ]
                         _rewards = [_crossed_map.get(m) for m in _display_mods]
                         _win_crossed.append(dict(_crossed_map))
                         if nf_plot is not None:
-                            hist_queue.put((_rewards, _threshs, _now()))
+                            hist_queue.put((_rewards, _judged, _now()))
                         # The parts ride with the values, ramped with them by the pump
                         # and split off there; _vals itself goes to OSC and LSL as is.
                         _queued = _vals
@@ -4038,7 +4154,7 @@ class RTStream(ModalityMixin):
 
                     _send = _feedback_on and not _rejected
                     if _track_latency and _t_end > 0.0:
-                        _lat_read.append(_t_read - _t_end)
+                        _lat_read.append(_t_read - _t_end + _stamp_lead)
                     for osc_sender in osc_senders if _send else ():
                         try:
                             osc_sender.send_all(_osc_names, _vals)
@@ -4067,7 +4183,10 @@ class RTStream(ModalityMixin):
                                 )
 
                     if _track_latency and _t_end > 0.0 and _send:
-                        _lat_out.append(_now() - _t_end)
+                        _lat_out.append(_now() - _t_end + _stamp_lead)
+                    for m, _thr in threshold_data.items():
+                        _level = judged_threshold(_proto_map[m]) if m in _crossed_map else None
+                        _thr.append(float("nan") if _level is None else float(_level))
                     # The feedback has reached the participant, so the window
                     # is part of the record from here on, whatever the displays
                     # below do.
@@ -4140,8 +4259,16 @@ class RTStream(ModalityMixin):
                 if _finished[0]:
                     return
                 _finished[0] = True
+                # The last windows, still queued: a session shorter than a pump's
+                # interval would otherwise end without reaching the viewer.
                 if spec_timer is not None and spec_timer.isActive():
-                    _pump_spec()  # its last columns, still queued
+                    _pump_spec()
+                if topo_timer is not None and topo_timer.isActive():
+                    _pump_topo_qt()
+                if psd_timer is not None and psd_timer.isActive():
+                    _pump_psd()
+                if raw_timer is not None and raw_timer.isActive():
+                    _pump_raw()
                 if nf_plot is not None and signal_timer.isActive():
                     _pump_signal()  # the last windows' history, still queued
                 for _t in (
@@ -4312,16 +4439,20 @@ class RTStream(ModalityMixin):
             # pyqtgraph so we use a separate slower timer.
             topo_timer: Optional[QTimer] = None
             if topo_plot is not None:
+                _topo_warned = [False]
 
                 def _pump_topo_qt() -> None:
                     topo_data = None
                     try:
                         while not topo_queue.empty():
                             topo_data = topo_queue.get_nowait()
+                        if topo_data is not None:
+                            topo_plot.push(topo_data)
                     except Exception:
-                        pass
-                    if topo_data is not None:
-                        topo_plot.push(topo_data)
+                        # Once: an error in a Qt timer slot must not end the session.
+                        if not _topo_warned[0]:
+                            _topo_warned[0] = True
+                            logger.warning("Topomap viewer update failed.", exc_info=True)
 
                 topo_timer = QTimer()
                 topo_timer.setInterval(200)  # 5 fps
@@ -4496,6 +4627,7 @@ class RTStream(ModalityMixin):
         n_gated = _final_n[id(_n_gated)]
         self.nf_data = {m: _final[id(v)] for m, v in nf_data.items()}
         self.reward_data = {m: _final[id(v)] for m, v in reward_data.items()}
+        self.threshold_data = {m: _final[id(v)] for m, v in threshold_data.items()}
         self._zscore_normalize = zscore_normalize
         # The protocol objects themselves, not just their rewards: `create_report`
         # needs `current_threshold` to say what the rewards were judged against,
@@ -4532,6 +4664,8 @@ class RTStream(ModalityMixin):
         self.gate_conditions = gate_conditions
         self.n_gated_windows = n_gated
         self._raw_chunks = _final[id(_raw_chunks)]
+        self._raw_starts = _final[id(_raw_starts)]
+        self._raw_ends = _final[id(_raw_ends)]
 
         # A gate that never opened looks exactly like a working session from the
         # outside: features are computed and saved, the plot updates, and the
@@ -4965,6 +5099,9 @@ class RTStream(ModalityMixin):
                         "run": block_run,
                         "nf_data": dict(self.nf_data),
                         "reward_data": {k: list(v) for k, v in self.reward_data.items()},
+                        "threshold_data": {
+                            k: list(v) for k, v in getattr(self, "threshold_data", {}).items()
+                        },
                         "window_onsets": list(getattr(self, "window_onsets", [])),
                         "window_durations": list(getattr(self, "window_durations", [])),
                         "n_short_windows": getattr(self, "n_short_windows", 0),
@@ -5218,37 +5355,9 @@ class RTStream(ModalityMixin):
     def _filter_as_stream(self, data: np.ndarray, sfreq: float) -> np.ndarray:
         """``data`` (channels, times) recorded before the session, filtered as the
         session's stream will filter its windows."""
-        baseline = data
-        notch = self._notch_freqs()
-        if isinstance(getattr(self, "stream", None), ArrayStream):
-            # ArrayStream filters its whole array zero-phase.
-            if self.bandpass_freq is not None:
-                baseline = mne.filter.filter_data(
-                    baseline, sfreq, *self.bandpass_freq, verbose=False
-                )
-            if notch:
-                baseline = mne.filter.notch_filter(baseline, sfreq, notch, verbose=False)
-            return baseline
-        # As StreamLSL.filter and notch_filter design them (a notch is a band-stop
-        # of width f / 200 plus a 1 Hz transition), each started at the data's level.
         bands = [tuple(self.bandpass_freq)] if self.bandpass_freq is not None else []
-        bands += [(f + f / 400 + 0.5, f - f / 400 - 0.5) for f in notch]
-        start = baseline[:, : max(1, int(0.1 * sfreq))].mean(axis=1)
-        for l_freq, h_freq in bands:
-            sos = mne.filter.create_filter(
-                None,
-                sfreq,
-                l_freq,
-                h_freq,
-                method="iir",
-                iir_params=dict(order=4, ftype="butter", output="sos"),
-                phase="forward",
-                verbose=False,
-            )["sos"]
-            zi = sosfilt_zi(sos)[:, np.newaxis, :] * start[np.newaxis, :, np.newaxis]
-            baseline, _ = sosfilt(sos, baseline, zi=zi, axis=-1)
-            start = baseline[:, : max(1, int(0.1 * sfreq))].mean(axis=1)
-        return baseline
+        bands += [_notch_band(f) for f in self._notch_freqs()]
+        return _filter_causal(data, sfreq, bands)
 
     def _blink_template_on_analysed(self, method: str) -> np.ndarray:
         """The blink template on the analysed channels, in their order; refused
@@ -6086,6 +6195,9 @@ class RTStream(ModalityMixin):
         rejected = _take("window_rejected")
         if rejected:
             windows["rejected"] = [int(v) for v in rejected]
+        artifact = _take("window_artifact")
+        if artifact:
+            windows["artifact"] = [int(v) for v in artifact]
         return (windows, t0) if with_t0 else windows
 
     def _session_meta(self, *, start_iso: Optional[str] = None) -> dict:
@@ -6286,6 +6398,10 @@ class RTStream(ModalityMixin):
                 payload["meta"]["clock"] = "lsl_stream_clock"
             if _windows:
                 payload["windows"] = _windows
+            if getattr(self, "_raw_chunks", None):
+                # Where the saved raw file starts on the stream's clock, to place it
+                # against the windows' onset_lsl.
+                _, payload["meta"]["raw_t0_lsl"], payload["meta"]["raw_t1_lsl"] = self._raw_layout()
             # The markers themselves, as received. Every per-window column above
             # is a lossy projection of this: a marker inside a window that was
             # dropped for being short appears in no column at all.
@@ -6311,12 +6427,17 @@ class RTStream(ModalityMixin):
             for m, vals in reward.items():
                 if vals:
                     payload["data"][f"reward_{m}"] = [_ser(v) for v in vals]
+            threshold = getattr(self, "threshold_data", {}) or {}
+            for m, vals in threshold.items():
+                if vals:
+                    payload["data"][f"threshold_{m}"] = [_ser(v) for v in vals]
             payload["columns"] = describe_nf_columns(
                 nf_data=self.nf_data,
                 windows=payload.get("windows"),
                 reward=reward,
                 snr=snr,
                 meta=payload["meta"],
+                threshold=threshold,
             )
             p = self.subject_dir / "beh" / f"{stem}_beh.json"
             with open(p, "w") as fh:
@@ -6333,6 +6454,7 @@ class RTStream(ModalityMixin):
                     windows=payload.get("windows"),
                     reward=reward,
                     snr=snr,
+                    threshold=threshold,
                     sidecar=False,
                     meta=payload["meta"],
                 )
@@ -6369,9 +6491,15 @@ class RTStream(ModalityMixin):
         if raw_data:
             chunks = getattr(self, "_raw_chunks", None)
             if chunks:
-                raw_all = np.concatenate(chunks, axis=1)
-                # The chunks are the analysed windows: `picks`, bads left out.
+                raw_all, _, skips = self._continuous_raw()
+                # The analysed channels: `picks`, bads left out.
                 raw_nf = RawArray(raw_all, self._acquired_info(), verbose=False)
+                if skips:
+                    raw_nf.set_annotations(
+                        mne.Annotations(
+                            [a for a, _ in skips], [d for _, d in skips], "BAD_ACQ_SKIP"
+                        )
+                    )
                 p = self.subject_dir / "eeg" / f"{stem}_eeg.fif"
                 raw_nf.save(p, overwrite=True, verbose=False)
                 saved["raw"] = p
@@ -6384,6 +6512,66 @@ class RTStream(ModalityMixin):
                 )
 
         return saved
+
+    def _raw_layout(self) -> tuple[list, Optional[float], Optional[float]]:
+        """The kept pieces in order, each with the zeros to put before it.
+
+        Returns ``([(piece, n_zeros), ...], t0, t1)``: the stream times of the
+        recording's first and last samples, ``None`` if no piece was timed. A
+        gap is measured from the previous timed piece's last sample, so clock
+        drift and jitter do not open one; a clock that goes back opens none, and
+        a jump longer than the session is the clock's, not a stall, so it is not
+        filled either.
+        """
+        chunks = list(getattr(self, "_raw_chunks", []) or [])
+        n_pieces = len(chunks)
+        starts = (list(getattr(self, "_raw_starts", []) or []) + [np.nan] * n_pieces)[:n_pieces]
+        ends = (list(getattr(self, "_raw_ends", []) or []) + [np.nan] * n_pieces)[:n_pieces]
+        sfreq = float(self._sfreq)
+        longest = (float(getattr(self, "duration", 0) or 0) + 60.0) * sfreq
+        layout, t0, n, last_end = [], None, 0, None
+        for chunk, start, end in zip(chunks, starts, ends):
+            if not chunk.shape[1]:
+                continue
+            zeros = 0
+            if np.isfinite(start):
+                if t0 is None:
+                    t0 = float(start) - n / sfreq  # untimed pieces before it come first
+                if last_end is not None:
+                    zeros = max(0, int(round((start - last_end) * sfreq)) - 1)
+                if zeros > longest:
+                    logger.warning(
+                        "The stream's clock jumped %.0f s, longer than the session; the "
+                        "saved raw file joins the samples on either side.",
+                        zeros / sfreq,
+                    )
+                    zeros = 0
+            layout.append((chunk, zeros))
+            n += zeros + chunk.shape[1]
+            if np.isfinite(end):
+                last_end = float(end)
+        return layout, t0, last_end
+
+    def _continuous_raw(self) -> tuple[np.ndarray, Optional[float], list]:
+        """The session's recording from the kept pieces, each at its time.
+
+        Returns ``(data, t0, skips)``: the samples, the stream time of the first
+        (``None`` if no piece was timed), and ``(onset, duration)`` in seconds
+        of each gap the session did not read, filled with zeros.
+        """
+        layout, t0, _ = self._raw_layout()
+        sfreq = float(self._sfreq)
+        n_ch = layout[0][0].shape[0] if layout else 0
+        # One allocation: a long session's recording is the largest thing saved.
+        data = np.zeros((n_ch, sum(z + c.shape[1] for c, z in layout)))
+        skips, n = [], 0
+        for chunk, zeros in layout:
+            if zeros:
+                skips.append((n / sfreq, zeros / sfreq))
+                n += zeros
+            data[:, n : n + chunk.shape[1]] = chunk
+            n += chunk.shape[1]
+        return data, t0, skips
 
     @classmethod
     def load_nf_data(cls, path: Union[str, Path]) -> dict:
@@ -6622,8 +6810,22 @@ class RTStream(ModalityMixin):
                         zorder=4,
                         label=f"rewarded ({int(hit.sum())}/{len(hit)})",
                     )
+                judged = np.asarray(
+                    (getattr(self, "threshold_data", {}) or {}).get(mod, []), dtype=float
+                )[: len(vals)]
                 threshold = getattr(protocols.get(mod), "current_threshold", None)
-                if threshold is not None and np.isfinite(threshold):
+                if judged.size and np.isfinite(judged).any():
+                    # The level each window was judged against, as it moved.
+                    ax.plot(
+                        t[: len(judged)],
+                        judged,
+                        ls="--",
+                        lw=1.0,
+                        color="#c0392b",
+                        alpha=0.7,
+                        label="threshold",
+                    )
+                elif threshold is not None and np.isfinite(threshold):
                     # A snapshot, not a trace: an adaptive protocol moved during the
                     # run and only its final value survives.
                     ax.axhline(
@@ -7007,6 +7209,7 @@ class RTStream(ModalityMixin):
                 reward=getattr(self, "reward_data", {}) or {},
                 snr=getattr(self, "snr_data", []) or [],
                 meta=meta,
+                threshold=getattr(self, "threshold_data", {}) or {},
             )
             # The sidecar also carries scalar session metadata (sfreq_hz and
             # friends) beside the per-column dicts; only the dicts are columns.

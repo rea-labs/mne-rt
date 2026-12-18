@@ -13,6 +13,9 @@ Version 1.4.0
 Enhancements
 ^^^^^^^^^^^^
 
+- :class:`~mne_rt.viz.SessionReplay` (``mne-rt replay``) scrubs or plays through a saved session: its
+  raw signal, features, rewards, markers, operator events and signal quality, in step.
+- The session JSON marks each window over the artifact limit (``windows["artifact"]``).
 - :class:`~mne_rt.viz.NFPlot` shows the session's history under the traces: the reward rate over the last
   30 s and since the start, the threshold, and this run's reward rate beside earlier runs'
   (:attr:`RTStream.run_history <mne_rt.RTStream.run_history>`).
@@ -70,10 +73,26 @@ Enhancements
   one theme and one stylesheet.
 - The viewers reopen where they were last closed, at the same size;
   :func:`mne_rt.viz.forget_window_positions` forgets those places.
+- Each window is saved with the threshold it was judged against
+  (``threshold_<modality>``), from the protocols' new ``judged_threshold``; NFPlot's
+  history strip and the report draw it as it moved.
 
 Bug fixes
 ^^^^^^^^^
 
+- The operator panel's End button no longer reads "Click again to end" once the session has ended.
+- NFPlot's history strip showed an adaptive protocol's threshold after it moved, not
+  the one the window was judged against.
+- A session on :meth:`~mne_rt.RTStream.connect_to_array` filters causally, as a live
+  stream does, so its features have a live session's delay.
+- The topomap, PSD and raw viewers get the session's last windows: a short session
+  could end before they were drawn.
+- ``cfc_sensor`` no longer prints pactools' progress bar to the terminal on every window.
+- Latencies measured on the mock player (``mock_lsl=True``) are no longer up to a chunk too short: it
+  stamps each chunk ahead of time.
+- Causal multiband GEDAI no longer stops the session when a window takes longer than the window
+  itself: it gets every sample since the last it cleaned.
+- An error drawing the topomap no longer ends the session: it is logged once, as for the other viewers.
 - The baseline that ASR, GEDAI, ORICA and the bad-channel and bad-window detectors are
   fitted on is filtered exactly as the session's windows are: notch included, without a
   start-up transient, and not twice when recorded after a session. ``notch_freq`` accepts
@@ -168,6 +187,11 @@ Bug fixes
   peak-to-peak amplitude, as documented, so rates can be higher than in 1.3 at the
   same threshold. EOG, ECG, stim and other non-brain channels are no longer counted,
   and MEG uses MNE's usual limits rather than the µV threshold.
+- The raw file saved with ``save=("raw",)`` held each sample twice, the session's
+  overlapping windows end to end; it is now the recording once, with any stretch the
+  session did not read marked ``BAD_ACQ_SKIP``.
+- With ``track={"snr": ...}``, one flat channel made every window's SNR n/a; flat
+  channels are left out of it.
 
 API changes
 ^^^^^^^^^^^
