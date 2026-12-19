@@ -8,6 +8,8 @@ import mne
 import numpy as np
 import pytest
 
+from mne_rt._montage import make_standard_montage
+
 pytestmark = pytest.mark.usefixtures("_destroy_widgets")
 SFREQ = 100.0
 T0 = 1000.0  # the stream's clock at the first window's onset
@@ -227,8 +229,10 @@ def test_keys_play_and_step_whatever_was_clicked(qt_app):
 
     w = SessionReplay(_session())
     w.show()
-    # Nothing in it takes the keys: a slider would take the arrows, a button the space.
-    assert all(c.focusPolicy() == Qt.FocusPolicy.NoFocus for c in w.findChildren(QWidget))
+    # Nothing in it takes the keys but the note field, when clicked: a slider
+    # would take the arrows, a button the space.
+    takes = [c for c in w.findChildren(QWidget) if c.focusPolicy() != Qt.FocusPolicy.NoFocus]
+    assert takes == [w._note_edit]
     w._play.click()  # a click leaves no focus behind
     assert w._playing
     QTest.keyClick(w, Qt.Key.Key_Space)
@@ -237,6 +241,11 @@ def test_keys_play_and_step_whatever_was_clicked(qt_app):
     assert w.time == pytest.approx(1.0)
     QTest.keyClick(w, Qt.Key.Key_Left)
     assert w.time == pytest.approx(1.0)  # already the first window's end
+    w._note_edit.setFocus()
+    QTest.keyClicks(w._note_edit, "a b")  # typed, not played
+    assert not w._playing
+    QTest.keyClick(w._note_edit, Qt.Key.Key_Return)
+    assert w.debrief[-1]["text"] == "a b" and not w._note_edit.hasFocus()
 
 
 def test_plus_and_minus_scale_the_raw(qt_app):
@@ -334,3 +343,367 @@ def test_quality_shows_artifacts_rejections_snr_and_bad_channels(qt_app):
     assert not w._raw_curves[1]._bad
     w.seek(4.5)
     assert w._raw_curves[1]._bad and not w._raw_curves[0]._bad
+
+
+def test_each_window_is_drawn_with_the_threshold_it_was_judged_against(qt_app):
+    from mne_rt.viz import SessionReplay
+
+    payload = _session()
+    thr = [None, None] + [0.5 * k for k in range(2, 20)]  # not judged during warmup
+    payload["data"]["threshold_sensor_power"] = thr
+    w = SessionReplay(payload)
+    w.seek(1.0)
+    assert np.isnan(w.window_at()["thresholds"]["sensor_power"])
+    assert "threshold" not in w._status.currentMessage()
+    w.seek(3.2)
+    assert w.window_at()["thresholds"] == {"sensor_power": 2.0}
+    assert "(threshold 2)" in w._status.currentMessage()
+    # Held flat over each window's stretch, so a step from one window to the next.
+    import pyqtgraph as pg
+
+    held = [
+        item
+        for view in w.findChildren(pg.GraphicsLayoutWidget)
+        for item in view.scene().items()
+        if isinstance(item, pg.PlotDataItem) and len(item.yData) == 40
+    ]
+    assert len(held) == 1
+    x, y = held[0].xData, held[0].yData
+    assert y[4] == y[5] == 1.0 and x[5] == pytest.approx(w._win_t1[2])
+
+
+def test_a_session_saved_before_thresholds_replays_without_them(qt_app):
+    from mne_rt.viz import SessionReplay
+
+    w = SessionReplay(_session())
+    w.seek(3.2)
+    assert w.window_at()["thresholds"] == {}
+
+
+def test_a_column_shorter_than_the_windows_is_not_drawn_past_its_end(qt_app):
+    from mne_rt.viz import SessionReplay
+
+    payload = _session()
+    for key in ("sensor_power", "reward_sensor_power"):
+        payload["data"][key] = payload["data"][key][:18]
+    payload["data"]["threshold_sensor_power"] = [1.0] * 15
+    w = SessionReplay(payload)
+    w.seek(1e6)
+    got = w.window_at()
+    assert np.isnan(got["values"]["sensor_power"])
+    assert np.isnan(got["thresholds"]["sensor_power"]) and not got["rewarded"]["sensor_power"]
+
+
+def _scalp_raw(seconds):
+    """Four scalp channels, 10 Hz at the back, each sample's time on C3."""
+    t = np.arange(int(seconds * SFREQ)) / SFREQ
+    info = mne.create_info(["Fz", "C3", "C4", "Oz"], SFREQ, "eeg")
+    info.set_montage(make_standard_montage("standard_1020"))
+    alpha = np.sin(2 * np.pi * 10 * t)
+    data = np.vstack([0.1 * alpha, t, -t, alpha]) * 1e-6
+    return mne.io.RawArray(data, info, verbose=False)
+
+
+def test_analyse_shows_the_window_under_the_cursor_against_the_baseline(qt_app, monkeypatch):
+    from mne_rt.viz import PSDPlot, SessionReplay, TopomapPlot
+
+    pushed = {"psd": [], "topo": []}
+    monkeypatch.setattr(PSDPlot, "push", lambda self, d: pushed["psd"].append(d))
+    monkeypatch.setattr(TopomapPlot, "push", lambda self, d: pushed["topo"].append(d))
+    payload = _session()
+    payload["meta"]["bandpass_hz"] = [1.0, 40.0]
+    base = _scalp_raw(20.0)
+    w = SessionReplay(payload, raw=_scalp_raw(10.5), baseline=base)
+    assert w._baseline is not None  # filtered: recorded before the session's filters
+    assert not np.allclose(w._baseline, base.get_data())
+    w.seek(3.2)  # window 4: 2.0 to 3.0 s
+    w._analyse.setChecked(True)
+    assert w._psd._base is not None and w._topo is not None
+    (got,) = pushed["psd"]
+    assert got.shape == (4, 100)
+    assert got[1, 0] == pytest.approx(2.0e-6) and got[1, -1] == pytest.approx(2.99e-6)
+    assert np.array_equal(pushed["topo"][0], got)
+    assert "window 5" in w._psd.windowTitle()
+    w.seek(3.4)  # the same window: nothing new
+    w.seek(5.2)
+    w._analysis_timer.timeout.emit()  # the coalescing timer, fired now
+    assert len(pushed["psd"]) == 2 and pushed["psd"][1][1, 0] == pytest.approx(4.0e-6)
+    w._psd.close()
+    qt_app.processEvents()  # dropped once Qt finished closing it
+    assert w._psd is None and w._analyse.isChecked()  # the topomap is still open
+    w._topo.close()
+    qt_app.processEvents()
+    assert not w._analyse.isChecked()
+
+
+def test_the_analysis_follows_while_playing(qt_app, monkeypatch):
+    """Played, the cursor moves every 50 ms: a timer restarted each time never fires."""
+    from mne_rt.viz import PSDPlot, SessionReplay
+
+    pushed = []
+    monkeypatch.setattr(PSDPlot, "push", lambda self, d: pushed.append(d))
+    w = SessionReplay(_session(), raw=_scalp_raw(10.5))
+    w.seek(1.2)
+    w._analyse.setChecked(True)
+    starts = []
+    timer = w._analysis_timer
+    for k in range(10):  # ten ticks, 0.05 s of session time apart
+        w.seek(1.25 + 0.3 * k)
+        starts.append(timer.isActive())
+        if k == 4:
+            timer.timeout.emit()
+            timer.stop()  # as the single shot does when it fires
+    assert len(pushed) == 2 and all(starts)
+
+
+def test_a_window_outside_the_saved_raw_is_not_shown_as_another(qt_app, monkeypatch):
+    from mne_rt.viz import PSDPlot, SessionReplay
+
+    monkeypatch.setattr(PSDPlot, "push", lambda self, d: None)
+    w = SessionReplay(_session(), raw=_scalp_raw(10.5))
+    w._raw.crop(tmax=9.0)  # as a raw that ended up to a second early would
+    w.seek(5.2)
+    w._analyse.setChecked(True)
+    assert "outside" not in w._psd.windowTitle()
+    w.seek(10.5)
+    w._analysis_timer.timeout.emit()
+    assert "window 20" in w._psd.windowTitle() and "outside the saved raw" in w._psd.windowTitle()
+
+
+def test_a_window_without_an_onset_leaves_a_gap_in_the_threshold(qt_app):
+    import pyqtgraph as pg
+
+    from mne_rt.viz import SessionReplay
+
+    payload = _session()
+    payload["windows"]["onset"][10] = None
+    payload["data"]["threshold_sensor_power"] = [1.0] * 20
+    w = SessionReplay(payload)
+    (line,) = [
+        item
+        for view in w.findChildren(pg.GraphicsLayoutWidget)
+        for item in view.scene().items()
+        if isinstance(item, pg.PlotDataItem) and len(item.yData) == 40
+    ]
+    x = line.xData[np.isfinite(line.xData)]
+    assert np.all(np.diff(x) >= 0)  # nothing drawn back to the start
+
+
+def test_a_baseline_recorded_through_the_filters_is_not_filtered_again(qt_app):
+    from mne_rt.viz import SessionReplay
+
+    payload = _session()
+    payload["meta"].update(bandpass_hz=[1.0, 40.0], notch_hz=[50.0], baseline_filtered=True)
+    base = _scalp_raw(20.0)
+    w = SessionReplay(payload, raw=_scalp_raw(10.5), baseline=base)
+    assert np.array_equal(w._baseline, base.get_data())
+
+
+def test_closing_the_replay_closes_its_analysis(qt_app):
+    from mne_rt.viz import SessionReplay
+
+    w = SessionReplay(_session(), raw=_scalp_raw(10.5))
+    w.seek(3.2)
+    w._analyse.setChecked(True)
+    psd, topo = w._psd, w._topo
+    assert psd._base is None  # no baseline: the spectrum alone
+    closed = []
+    psd.closed.connect(lambda: closed.append("psd"))
+    topo.closed.connect(lambda: closed.append("topo"))
+    w.close()
+    assert sorted(closed) == ["psd", "topo"]
+
+
+def test_analyse_needs_the_raw_and_a_baseline_must_match_it(qt_app, caplog):
+    from mne_rt.viz import SessionReplay
+
+    assert not SessionReplay(_session())._analyse.isEnabled()
+    w = SessionReplay(_session(), raw=_scalp_raw(10.5), baseline=_raw(20.0))
+    assert w._baseline is None
+
+
+@pytest.mark.parametrize(
+    "file_id, session_id, used",
+    [
+        ("a1", "a1", True),  # the baseline the session ran with
+        ("b2", "a1", False),  # a later baseline overwrote it
+        (None, None, False),  # a session on a baseline set by hand
+    ],
+)
+def test_the_baseline_beside_the_session_file_is_its_own(
+    qt_app, tmp_path, file_id, session_id, used
+):
+    from mne_rt.rt_stream import _BASELINE_ID
+    from mne_rt.viz import SessionReplay
+
+    payload = _session()
+    payload["meta"]["baseline_id"] = session_id
+    beh = tmp_path / "beh" / "sub-01_ses-01_task-neurofeedback_beh.json"
+    beh.parent.mkdir()
+    beh.write_text(json.dumps(payload))
+    (tmp_path / "eeg").mkdir()
+    _scalp_raw(10.5).save(tmp_path / "eeg" / "sub-01_ses-01_task-neurofeedback_eeg.fif")
+    base = _scalp_raw(20.0)
+    if file_id:
+        base.info["description"] = _BASELINE_ID + file_id
+    base.save(tmp_path / "eeg" / "sub-01_ses-01_task-baseline_eeg.fif")
+    w = SessionReplay(beh)
+    assert (w._baseline is not None) == used
+    if used:
+        assert w._baseline.shape == (4, 2000)
+
+
+def _bar(w, m="sensor_power"):
+    bar, thr, text = w._sent_bars[m]
+    return float(bar.opts["height"][0]), thr, text.toPlainText()
+
+
+def test_the_display_shows_what_was_sent_and_nothing_when_nothing_was(qt_app):
+    from mne_rt.viz import SessionReplay
+
+    payload = _session()
+    payload["data"]["threshold_sensor_power"] = [2.5] * 20
+    payload["windows"]["gated"] = [int(k == 7) for k in range(20)]
+    payload["windows"]["rejected"] = [int(k == 9) for k in range(20)]
+    w = SessionReplay(payload)
+    w.seek(3.0)  # window 4: sent, rewarded (k % 4 == 0)
+    height, thr, text = _bar(w)
+    assert height == 4.0 and text == "4"
+    assert thr.isVisible() and thr.value() == 2.5
+    assert "rewarded" in w._sent_note.text()
+    w.seek(3.5)  # window 5: paused
+    assert _bar(w)[0] == 0.0 and _bar(w)[2] == "—" and not _bar(w)[1].isVisible()
+    assert "Paused" in w._sent_note.text()
+    w.seek(4.5)  # window 7: outside the feedback conditions
+    assert _bar(w)[2] == "—" and "conditions" in w._sent_note.text()
+    w.seek(5.5)  # window 9: rejected
+    assert _bar(w)[2] == "—" and "Rejected" in w._sent_note.text()
+    w.seek(6.0)  # window 10: sent, not rewarded
+    assert _bar(w)[0] == 10.0 and "rewarded" not in w._sent_note.text()
+
+
+def test_debrief_notes_are_saved_in_the_session_file_apart_from_the_operator(qt_app, tmp_path):
+    from mne_rt.viz import SessionReplay
+
+    fname = tmp_path / "sub-01_ses-01_task-nf_run-01_beh.json"
+    fname.write_text(json.dumps(_session()))
+    w = SessionReplay(fname)
+    w.seek(4.0)
+    w._note_edit.setText("drowsy here")
+    w._add_typed_note()
+    w.add_note("", t=2.0)  # a mark
+    assert [(d["onset"], d["kind"], d["text"]) for d in w.debrief] == [
+        (2.0, "mark", ""),
+        (4.0, "note", "drowsy here"),
+    ]
+    assert w._note_list.count() == 2
+    saved = json.loads(fname.read_text())
+    assert saved["debrief"]["text"] == ["", "drowsy here"]
+    assert saved["operator"]["text"] == ["blink", ""]  # the session's own, untouched
+    assert saved["data"] == _session()["data"]
+    assert not fname.with_name(fname.name + ".tmp").exists()
+    w.close()
+
+    again = SessionReplay(fname)  # read back, and drawn
+    assert [d["text"] for d in again.debrief] == ["", "drowsy here"]
+    assert len(again._debrief_lines) == 2 * len(again._feature_plots)
+    again._note_list.setCurrentRow(0)
+    again._remove_selected()
+    assert json.loads(fname.read_text())["debrief"]["kind"] == ["note"]
+    again._note_list.itemDoubleClicked.emit(again._note_list.item(0))
+    assert again.time == pytest.approx(4.0)
+
+
+def test_debrief_notes_without_a_session_file_stay_in_the_replay(qt_app):
+    from mne_rt.viz import SessionReplay
+
+    w = SessionReplay(_session())
+    w.add_note("in memory")
+    assert w.debrief[0]["text"] == "in memory"
+    assert "debrief" not in _session()
+
+
+def test_a_note_that_cannot_be_saved_stays_in_the_replay(qt_app, tmp_path, monkeypatch):
+    import mne_rt.viz.session_replay as replay
+
+    fname = tmp_path / "sub-01_ses-01_task-nf_beh.json"
+    fname.write_text(json.dumps(_session()))
+    w = replay.SessionReplay(fname)
+
+    def locked(*args):  # a read-only share, a full disk, a file open elsewhere
+        raise PermissionError("denied")
+
+    monkeypatch.setattr(replay.os, "replace", locked)
+    w.add_note("kept")
+    assert w.debrief[0]["text"] == "kept"
+    assert w._note_hint.text().startswith("Not saved")
+    assert "debrief" not in json.loads(fname.read_text())
+    assert list(tmp_path.iterdir()) == [fname]  # no .tmp left behind
+
+
+def test_two_replays_of_one_session_keep_each_others_notes(qt_app, tmp_path):
+    from mne_rt.viz import SessionReplay
+
+    fname = tmp_path / "sub-01_ses-01_task-nf_beh.json"
+    fname.write_text(json.dumps(_session()))
+    a, b = SessionReplay(fname), SessionReplay(fname)
+    a.add_note("drowsy", t=2.0)
+    b.add_note("blink", t=3.0)
+    assert json.loads(fname.read_text())["debrief"]["text"] == ["drowsy", "blink"]
+    assert [d["text"] for d in b.debrief] == ["drowsy", "blink"]
+
+
+def test_debrief_columns_short_or_missing_are_filled_not_dropped(qt_app, tmp_path):
+    from mne_rt.viz import SessionReplay
+
+    payload = _session()
+    payload["debrief"] = {"onset": [1.0, None, 2.0], "text": ["a", "b", ""]}  # no kind, no written
+    fname = tmp_path / "sub-01_ses-01_task-nf_beh.json"
+    fname.write_text(json.dumps(payload))
+    w = SessionReplay(fname)
+    assert [(d["onset"], d["kind"], d["text"]) for d in w.debrief] == [
+        (1.0, "note", "a"),
+        (2.0, "mark", ""),
+    ]
+    w.add_note("c", t=3.0)
+    assert json.loads(fname.read_text())["debrief"]["text"] == ["a", "", "c"]
+
+
+def test_a_note_is_placed_in_the_session(qt_app):
+    from mne_rt.viz import SessionReplay
+
+    w = SessionReplay(_session())
+    with pytest.raises(ValueError, match="finite"):
+        w.add_note("x", t=float("nan"))
+    w.add_note("late", t=1e6)
+    assert w.debrief[0]["onset"] == pytest.approx(w._t_max)
+
+
+def test_escape_or_a_click_on_the_plots_gives_the_keys_back(qt_app):
+    from qtpy.QtCore import Qt
+    from qtpy.QtTest import QTest
+
+    from mne_rt.viz import SessionReplay
+
+    w = SessionReplay(_session())
+    w.show()
+    w.activateWindow()
+    w._note_edit.setFocus()
+    QTest.keyClick(w._note_edit, Qt.Key.Key_Escape)
+    assert not w._note_edit.hasFocus()
+
+
+@pytest.mark.parametrize(
+    "outputs, title", [(["osc"], "Sent to the display"), ([], "Feedback values")]
+)
+def test_the_panel_says_whether_a_display_got_the_values(qt_app, outputs, title):
+    from qtpy.QtWidgets import QGroupBox
+
+    from mne_rt.viz import SessionReplay
+
+    payload = _session()
+    payload["meta"]["feedback_outputs"] = outputs
+    w = SessionReplay(payload)
+    w.seek(3.0)
+    assert title in [g.title() for g in w.findChildren(QGroupBox)]
+    assert ("no OSC or LSL output" in w._sent_note.text()) is (not outputs)

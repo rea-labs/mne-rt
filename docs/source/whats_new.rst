@@ -13,8 +13,21 @@ Version 1.4.0
 Enhancements
 ^^^^^^^^^^^^
 
+- :class:`~mne_rt.viz.TopomapPlot` builds each map's interpolation once and redraws only the maps: 23 ms a frame
+  instead of 45.
+- The viewers draw their grid behind the data instead of in their axes, which no longer repaint with each frame:
+  :class:`~mne_rt.viz.NFPlot` takes 12 ms a frame instead of 28 on a HiDPI screen, RawPlot 8 instead of 12.
+- The :ref:`latency` page times each artifact correction and each viewer's frame (``benchmarks/latency.py --viewers``).
+- :class:`~mne_rt.viz.SessionReplay` shows the values sent to the participant's display, as bars against their
+  thresholds, and takes debrief notes (:meth:`~mne_rt.viz.SessionReplay.add_note`), saved in the session's file.
+- :class:`~mne_rt.viz.RawPlot` draws all 306 MEG channels at 1 to 4 kHz in about a frame (30 ms), and a page of 20 in
+  4 ms; it and :class:`~mne_rt.viz.PSDPlot` report their frame time (``frame_ms``) and say in the log when they cannot keep up.
 - :class:`~mne_rt.viz.SessionReplay` (``mne-rt replay``) scrubs or plays through a saved session: its
-  raw signal, features, rewards, markers, operator events and signal quality, in step.
+  raw signal, features with the threshold each window was judged against, rewards, markers,
+  operator events and signal quality, in step; *Analyse window* shows the window under the
+  cursor's spectrum against the baseline's, and its topomap.
+- The session JSON records the stream's band-pass and notch, and whether the baseline was
+  recorded through them (``bandpass_hz``, ``notch_hz``, ``baseline_filtered``).
 - The session JSON marks each window over the artifact limit (``windows["artifact"]``).
 - :class:`~mne_rt.viz.NFPlot` shows the session's history under the traces: the reward rate over the last
   30 s and since the start, the threshold, and this run's reward rate beside earlier runs'
@@ -80,6 +93,8 @@ Enhancements
 Bug fixes
 ^^^^^^^^^
 
+- :class:`~mne_rt.viz.TopomapPlot`'s maps no longer depend on the data's units: at EEG band powers MNE's interpolation
+  stopped early and drew them a few percent off.
 - The operator panel's End button no longer reads "Click again to end" once the session has ended.
 - NFPlot's history strip showed an adaptive protocol's threshold after it moved, not
   the one the window was judged against.

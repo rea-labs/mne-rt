@@ -9,7 +9,9 @@ SessionReplay
 
 from __future__ import annotations
 
+import datetime
 import json
+import os
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Optional, Union
@@ -23,6 +25,8 @@ from qtpy.QtWidgets import (
     QComboBox,
     QHBoxLayout,
     QLabel,
+    QLineEdit,
+    QListWidget,
     QMainWindow,
     QPushButton,
     QSlider,
@@ -37,7 +41,7 @@ from mne_rt.viz._decimate import peak_decimate
 from mne_rt.viz._labels import _label_for
 from mne_rt.viz._layout import fit_to_screen
 from mne_rt.viz._sensor_selector import SensorSelector, sensor_positions
-from mne_rt.viz.nf_plot import _COLORS, _REWARD_ALPHA, _REWARD_COLOR
+from mne_rt.viz.nf_plot import _COLORS, _REWARD_ALPHA, _REWARD_COLOR, _THRESHOLD_COLOR
 
 SPEEDS = (0.5, 1.0, 2.0, 4.0, 8.0)
 SPANS = (5.0, 10.0, 20.0, 30.0)
@@ -48,12 +52,22 @@ _MARKER_COLOR = "#c0c0d8"
 _OPERATOR_COLOR = "#ffb74d"
 _ARTIFACT_COLOR = "#ffb74d"
 _REJECTED_COLOR = "#e57373"
+_DEBRIEF_COLOR = "#80deea"
+_NOT_SENT_COLOR = "#55557a"
 _STRIP_PX = 26
 
 
 def _floats(values) -> np.ndarray:
     """A saved column as floats, ``None`` (a window with no value) as NaN."""
     return np.array([np.nan if v is None else float(v) for v in values], dtype=float)
+
+
+def _per_window(values, n: int) -> np.ndarray:
+    """A per-window column, NaN where a short one (a file written in part) ends."""
+    out = np.full(n, np.nan)
+    v = _floats(values)[:n]
+    out[: v.size] = v
+    return out
 
 
 def _spans(t0: np.ndarray, t1: np.ndarray, on: np.ndarray) -> list[tuple[float, float]]:
@@ -69,6 +83,15 @@ def _spans(t0: np.ndarray, t1: np.ndarray, on: np.ndarray) -> list[tuple[float, 
     return [(a, b) for a, b in out]
 
 
+def _baseline_beside(fname: Path) -> Optional[Path]:
+    """``eeg/sub-X_ses-Y_task-baseline_eeg.fif``, as record_baseline saves it."""
+    if not fname.name.endswith("_beh.json") or "_task-" not in fname.name:
+        return None
+    prefix = fname.name[: fname.name.index("_task-")]
+    path = fname.parent.parent / "eeg" / f"{prefix}_task-baseline_eeg.fif"
+    return path if path.exists() else None
+
+
 def _raw_beside(fname: Path) -> Optional[Path]:
     """``eeg/<stem>_eeg.fif`` next to ``beh/<stem>_beh.json``, if saved."""
     if not fname.name.endswith("_beh.json"):
@@ -78,18 +101,53 @@ def _raw_beside(fname: Path) -> Optional[Path]:
     return path if path.exists() else None
 
 
+def _read_debrief(payload: dict) -> list[dict]:
+    """The ``"debrief"`` notes, a dict each; a column short or missing is filled."""
+    deb = payload.get("debrief") or {}
+    cols = {k: list(deb.get(k, [])) for k in ("kind", "text", "written")}
+    out, skipped = [], 0
+    for i, t in enumerate(list(deb.get("onset", []))):
+        try:
+            t = float(t)
+        except (TypeError, ValueError):
+            t = float("nan")
+        if not np.isfinite(t):
+            skipped += 1
+            continue
+        text = str(cols["text"][i]) if i < len(cols["text"]) else ""
+        kind = str(cols["kind"][i]) if i < len(cols["kind"]) else ("note" if text else "mark")
+        written = str(cols["written"][i]) if i < len(cols["written"]) else ""
+        out.append({"onset": t, "kind": kind, "text": text, "written": written})
+    if skipped:
+        logger.warning("Debrief: %d note(s) without a valid time left out.", skipped)
+    return sorted(out, key=lambda d: d["onset"])
+
+
+def _note_key(d: dict) -> tuple:
+    return (round(d["onset"], 3), d["kind"], d["text"], d["written"])
+
+
 class SessionReplay(QMainWindow):
     """Scrub or play through a saved session.
 
     The session's features, one row each over the whole session, with the
-    windows the protocol rewarded, the windows the operator paused, the
+    windows the protocol rewarded and the threshold each was judged against
+    (saved from 1.4), the windows the operator paused, the
     conditions, the markers and the operator's marks and notes; its quality,
     the SNR and the windows over the artifact limit or rejected, and when a
     channel was found bad; above them, the raw signal up to the cursor, when it
     was saved, its channels chosen on a scalp map. Click or drag the cursor, or
     the slider, play at 0.5x to 8x, or step window by window; the wheel zooms
     the session and a double click shows all of it. The status bar reads out
-    the window under the cursor.
+    the window under the cursor; *Analyse window* opens its spectrum, against
+    the baseline's, and its topomap, following the cursor.
+
+    Beside them, the values the session sent to the participant's display (on
+    OSC or LSL) for the window under the cursor, as bars against the threshold
+    each was judged against, green when rewarded; none when the window was
+    paused, gated or rejected, as none was sent. The display itself was another
+    program's. Notes and marks added while replaying (:meth:`add_note`) are
+    saved in the session's file, under ``"debrief"``, apart from the operator's.
 
     Parameters
     ----------
@@ -102,6 +160,11 @@ class SessionReplay(QMainWindow):
         ``eeg/<stem>_eeg.fif`` beside ``fname``'s folder; ``None`` uses that one,
         or shows none. Another recording cannot be placed in the session's time
         and is not shown.
+    baseline : str | Path | mne.io.Raw | None
+        The session's baseline, drawn under the analysed window's spectrum, if
+        it is not ``eeg/sub-<id>_ses-<id>_task-baseline_eeg.fif`` beside
+        ``fname``'s folder; ``None`` uses that one, or draws none. Filtered as
+        the session's stream filtered its windows, when it was recorded before.
     span : float
         Seconds of raw signal shown, ending at the cursor: 5, 10, 20 or 30.
     speed : float
@@ -129,6 +192,7 @@ class SessionReplay(QMainWindow):
         fname: Union[str, Path, dict],
         raw: Union[str, Path, mne.io.BaseRaw, None] = None,
         *,
+        baseline: Union[str, Path, mne.io.BaseRaw, None] = None,
         span: float = 10.0,
         speed: float = 1.0,
         verbose=None,
@@ -147,7 +211,15 @@ class SessionReplay(QMainWindow):
             payload = json.loads(path.read_text())
         ns = SimpleNamespace()
         self._load_session(ns, payload)
+        ns._path = path
+        ns._removed: set = set()  # removed here: not brought back from the file
         self._load_raw(ns, raw if raw is not None else (_raw_beside(path) if path else None))
+        if baseline is not None:
+            self._load_baseline(ns, baseline, found=False)
+        elif path is not None and _baseline_beside(path) is not None:
+            self._load_baseline(ns, _baseline_beside(path), found=True)
+        else:
+            ns._baseline = None
         super().__init__()
         vars(self).update(vars(ns))
         self._span, self._speed = float(span), float(speed)
@@ -161,6 +233,12 @@ class SessionReplay(QMainWindow):
         self._timer = QTimer(self)
         self._timer.setInterval(int(_TICK_S * 1000))
         self._timer.timeout.connect(self._tick)
+        self._psd = self._topo = None
+        self._analysed: Optional[int] = None
+        self._analysis_timer = QTimer(self)
+        self._analysis_timer.setSingleShot(True)
+        self._analysis_timer.setInterval(120)
+        self._analysis_timer.timeout.connect(self._analyse_window)
         self.seek(self._t_min)
 
     # The session
@@ -188,12 +266,18 @@ class SessionReplay(QMainWindow):
         # would too. Never longer than the window (after a gap, say).
         prev = np.concatenate([[-np.inf], ns._win_t1[:-1]])
         ns._slot_t0 = np.fmax(np.nan_to_num(prev, nan=-np.inf), ns._win_t0)
-        ns._values = {m: _floats(data[m])[:n] for m in ns._mods}
+        ns._values = {m: _per_window(data[m], n) for m in ns._mods}
         ns._rewarded = {}
         for m in ns._mods:
             r = data.get(f"reward_{m}")
             if r is not None:
-                ns._rewarded[m] = np.nan_to_num(_floats(r)[:n]) > 0
+                ns._rewarded[m] = np.nan_to_num(_per_window(r, n)) > 0
+        # The level each window was judged against (saved from 1.4), NaN where none.
+        ns._thresholds = {
+            m: _per_window(data[f"threshold_{m}"], n)
+            for m in ns._mods
+            if data.get(f"threshold_{m}") is not None
+        }
         ns._conditions = list(windows.get("condition") or [None] * n)
         ns._paused = np.asarray(windows.get("paused") or [0] * n, dtype=bool)
         ns._rejected = np.asarray(windows.get("rejected") or [0] * n, dtype=bool)
@@ -220,6 +304,8 @@ class SessionReplay(QMainWindow):
         ns._op_t = _rel(op.get("onset_lsl", []))
         ns._op_kind = list(op.get("kind", []))[: ns._op_t.size]
         ns._op_text = list(op.get("text", []))[: ns._op_t.size]
+        ns._debrief = _read_debrief(payload)
+        ns._outputs = meta.get("feedback_outputs")
         ns._meta = meta
         finite = ns._win_t1[np.isfinite(ns._win_t1)]
         ns._t_min = float(np.nanmin(ns._win_t0)) if np.isfinite(ns._win_t0).any() else 0.0
@@ -283,6 +369,45 @@ class SessionReplay(QMainWindow):
             if a["description"] == "BAD_ACQ_SKIP"
         ]
 
+    @staticmethod
+    def _load_baseline(ns, baseline, found: bool) -> None:
+        """The baseline on the raw's channels, filtered as the session's windows.
+
+        One found beside the session is used only if it is the one the session
+        ran with: the file is overwritten by each baseline recorded.
+        """
+        from mne_rt.rt_stream import _baseline_id
+
+        ns._baseline = None
+        if ns._raw is None:
+            return
+        if not isinstance(baseline, mne.io.BaseRaw):
+            baseline = mne.io.read_raw_fif(baseline, preload=True, verbose=False)
+        want, got = ns._meta.get("baseline_id"), _baseline_id(baseline)
+        if (found and (want is None or got != want)) or (got and want and got != want):
+            logger.warning(
+                "The baseline file is not the one this session ran with (a later baseline "
+                "overwrote it); analysing without it."
+            )
+            return
+        missing = sorted(set(ns._raw.ch_names) - set(baseline.ch_names))
+        if missing or baseline.info["sfreq"] != ns._raw.info["sfreq"]:
+            logger.warning(
+                "The baseline does not match the session's raw (%s); analysing without it.",
+                f"no {', '.join(missing[:3])}" if missing else "another rate",
+            )
+            return
+        data = baseline.get_data(picks=ns._raw.ch_names)
+        meta = ns._meta
+        if not meta.get("baseline_filtered"):
+            from mne_rt.rt_stream import _filter_causal, _notch_band
+
+            bands = [tuple(meta["bandpass_hz"])] if meta.get("bandpass_hz") else []
+            bands += [_notch_band(float(f)) for f in meta.get("notch_hz") or []]
+            if bands:
+                data = _filter_causal(data, baseline.info["sfreq"], bands)
+        ns._baseline = data
+
     # Navigation
 
     @property
@@ -304,6 +429,11 @@ class SessionReplay(QMainWindow):
         self._follow()
         self._draw_raw()
         self._readout()
+        self._draw_sent()
+        if (self._psd is not None or self._topo is not None) and not (
+            self._analysis_timer.isActive()
+        ):
+            self._analysis_timer.start()  # at most every 120 ms, while playing too
 
     def show_all(self) -> None:
         """Show the whole session, after zooming in."""
@@ -358,7 +488,8 @@ class SessionReplay(QMainWindow):
         -------
         window : dict | None
             ``"index"``, ``"onset"``, ``"values"`` (by modality), ``"rewarded"``
-            (by modality with a protocol), ``"condition"``, ``"paused"``,
+            (by modality with a protocol), ``"thresholds"`` (by modality with a
+            saved threshold, NaN where the window was not judged), ``"condition"``, ``"paused"``,
             ``"rejected"``, ``"gated"``, ``"artifact"`` and ``"snr"`` (NaN when
             not tracked); ``None`` before the first window ended.
         """
@@ -372,6 +503,7 @@ class SessionReplay(QMainWindow):
             "onset": float(self._win_t0[k]),
             "values": {m: float(v[k]) for m, v in self._values.items()},
             "rewarded": {m: bool(r[k]) for m, r in self._rewarded.items()},
+            "thresholds": {m: float(v[k]) for m, v in self._thresholds.items()},
             "condition": self._conditions[k] if k < len(self._conditions) else None,
             "paused": bool(self._paused[k]) if k < self._paused.size else False,
             "rejected": bool(self._rejected[k]) if k < self._rejected.size else False,
@@ -431,6 +563,9 @@ class SessionReplay(QMainWindow):
         parts = [f"Window {w['index'] + 1} at {self._clock(w['onset'])}"]
         for m, v in w["values"].items():
             text = f"{_label_for(m)}: {v:.4g}" if np.isfinite(v) else f"{_label_for(m)}: —"
+            thr = w["thresholds"].get(m, float("nan"))
+            if np.isfinite(thr):
+                text += f" (threshold {thr:.4g})"
             if w["rewarded"].get(m):
                 text += ", rewarded"
             parts.append(text)
@@ -481,7 +616,13 @@ class SessionReplay(QMainWindow):
             color = _COLORS[k % len(_COLORS)] if m is not None else _theme.FG
             self._feature_row(feats, row + k, m, label, values, color, px, last)
         feats.scene().sigMouseClicked.connect(self._clicked)
-        lay.addWidget(feats, stretch=2 + len(rows))
+        middle = QWidget(central)
+        side_by_side = QHBoxLayout(middle)
+        side_by_side.setContentsMargins(0, 0, 0, 0)
+        side_by_side.addWidget(feats, stretch=1)
+        side_by_side.addWidget(self._build_side(middle, px))
+        lay.addWidget(middle, stretch=2 + len(rows))
+        self._draw_debrief()
 
         bar = QWidget(self)
         controls = QHBoxLayout(bar)
@@ -513,6 +654,16 @@ class SessionReplay(QMainWindow):
         self._speed_box.setCurrentIndex(SPEEDS.index(self._speed))
         self._speed_box.currentIndexChanged.connect(lambda i: setattr(self, "_speed", SPEEDS[i]))
         controls.addWidget(self._speed_box)
+        self._analyse = QPushButton("Analyse window", bar)
+        self._analyse.setCheckable(True)
+        self._analyse.setEnabled(self._raw is not None)
+        self._analyse.setToolTip(
+            "The spectrum of the window under the cursor, against the baseline's, and its topomap"
+            if self._raw is not None
+            else 'Needs the session\'s raw file (save=("raw",))'
+        )
+        self._analyse.toggled.connect(self._set_analysis)
+        controls.addWidget(self._analyse)
         if self._raw is not None:
             controls.addWidget(_panel.key_label("Raw span", bar))
             self._span_box = QComboBox(bar)
@@ -528,6 +679,7 @@ class SessionReplay(QMainWindow):
         # space and the arrows first.
         for child in self.findChildren(QWidget):
             child.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self._note_edit.setFocusPolicy(Qt.FocusPolicy.ClickFocus)  # typed into
 
     def _build_raw(self, parent, px: float) -> QWidget:
         """The raw plot, and beside it the channels shown and their scale."""
@@ -744,6 +896,14 @@ class SessionReplay(QMainWindow):
             span = pg.LinearRegionItem((a, z), movable=False, brush=pg.mkBrush(*_PAUSED_COLOR))
             span.setZValue(-14)
             pi.addItem(span)
+        if m in self._thresholds:
+            # Held over each window's own stretch, as its value is judged there.
+            thr = self._thresholds[m]
+            x = np.column_stack([self._slot_t0, self._win_t1]).ravel()
+            y = np.repeat(thr, 2)
+            pen = pg.mkPen(_THRESHOLD_COLOR, width=1.5 * px)
+            pen.setDashPattern([6, 4])
+            pi.plot(np.where(np.isfinite(x), x, np.nan), y, pen=pen, connect="finite")
         pi.plot(self._win_t1, values, pen=pg.mkPen(color, width=2 * px), connect="finite")
         for t, name in zip(self._marker_t, self._marker_label):
             pi.addItem(
@@ -773,6 +933,7 @@ class SessionReplay(QMainWindow):
 
     def _clicked(self, event) -> None:
         """A click on the session moves the cursor there; a double click zooms out."""
+        self._note_edit.clearFocus()  # the keys play and step again
         if event.button() != Qt.MouseButton.LeftButton:
             return
         if event.double():
@@ -805,10 +966,291 @@ class SessionReplay(QMainWindow):
             self.scale_raw(2.0)
         elif key == Qt.Key.Key_Minus:
             self.scale_raw(0.5)
+        elif key == Qt.Key.Key_Escape:
+            self._note_edit.clearFocus()
         else:
             super().keyPressEvent(event)
 
+    # What the participant's display was sent
+
+    def _build_side(self, parent, px: float) -> QWidget:
+        side = QWidget(parent)
+        per_row = min(3, len(self._mods))  # more modalities wrap onto rows
+        side.setFixedWidth(max(260, 40 + 130 * per_row))
+        col = QVBoxLayout(side)
+        col.setContentsMargins(4, 0, 0, 0)
+        title = "Sent to the display" if self._outputs else "Feedback values"
+        sent = _panel.group(col, title)
+        view = pg.GraphicsLayoutWidget(side)
+        view.setBackground(_theme.BG)
+        self._sent_bars: dict = {}
+        for k, m in enumerate(self._mods):
+            pi = view.addPlot(row=k // per_row, col=k % per_row)
+            # Each its own axis: the modalities are on scales of their own.
+            _theme.style_axes(pi, px, values=False)
+            pi.getAxis("left").setWidth(44)
+            pi.setMouseEnabled(x=False, y=False)
+            pi.hideButtons()
+            pi.setTitle(_label_for(m), color=_COLORS[k % len(_COLORS)], size="9pt")
+            vals = np.r_[self._values[m], self._thresholds.get(m, []), 0.0]
+            vals = vals[np.isfinite(vals)]
+            lo, hi = float(vals.min()), float(vals.max())
+            pad = 0.08 * ((hi - lo) or 1.0)
+            # The session's whole range: a bar's height reads the same all along.
+            pi.setYRange(lo - pad, hi + pad, padding=0)
+            pi.setXRange(-0.6, 0.6, padding=0)
+            bar = pg.BarGraphItem(x=[0.0], height=[0.0], width=0.7, brush=_NOT_SENT_COLOR)
+            pi.addItem(bar)
+            thr = pg.InfiniteLine(
+                angle=0, pen=pg.mkPen(_THRESHOLD_COLOR, width=2 * px, style=Qt.PenStyle.DashLine)
+            )
+            thr.setVisible(False)
+            pi.addItem(thr)
+            text = pg.TextItem("", color=_theme.LABEL_TEXT, anchor=(0.5, 0.0))
+            text.setPos(0.0, hi + pad)
+            pi.addItem(text)
+            self._sent_bars[m] = (bar, thr, text)
+        view.setMinimumHeight(160 * (1 + (len(self._mods) - 1) // per_row))
+        sent.addWidget(view, stretch=1)
+        self._sent_note = QLabel("", side)
+        self._sent_note.setWordWrap(True)
+        sent.addWidget(self._sent_note)
+
+        notes = _panel.group(col, "Debrief notes")
+        self._note_edit = QLineEdit(side)
+        self._note_edit.setPlaceholderText("A note at the cursor")
+        self._note_edit.returnPressed.connect(self._add_typed_note)
+        notes.addWidget(self._note_edit)
+        buttons, blay = _panel.row(side)
+        add = QPushButton("Add note", side)
+        add.clicked.connect(self._add_typed_note)
+        mark = QPushButton("Mark", side)
+        mark.setToolTip("A mark at the cursor, with no text")
+        mark.clicked.connect(lambda: (self._note_edit.clearFocus(), self.add_note("")))
+        remove = QPushButton("Remove", side)
+        remove.clicked.connect(lambda: (self._note_edit.clearFocus(), self._remove_selected()))
+        for b in (add, mark, remove):
+            blay.addWidget(b)
+        notes.addWidget(buttons)
+        self._note_list = QListWidget(side)
+        self._note_list.itemDoubleClicked.connect(
+            lambda item: self.seek(self._debrief[self._note_list.row(item)]["onset"])
+        )
+        notes.addWidget(self._note_list, stretch=1)
+        self._note_hint = QLabel(
+            "Saved in the session's file." if self._path else "Not saved: no session file.", side
+        )
+        self._note_hint.setWordWrap(True)
+        self._note_hint.setStyleSheet(f"color:{_panel.HINT}; font-size:10px;")
+        notes.addWidget(self._note_hint)
+        return side
+
+    def _draw_sent(self) -> None:
+        w = self.window_at()
+        sent = w is not None and not (w["paused"] or w["gated"] or w["rejected"])
+        for m, (bar, thr, text) in self._sent_bars.items():
+            v = w["values"][m] if w is not None else float("nan")
+            on = bool(sent and np.isfinite(v))
+            color = _REWARD_COLOR if (on and w["rewarded"].get(m)) else None
+            brush = pg.mkBrush(*color) if color else _COLORS[self._mods.index(m) % len(_COLORS)]
+            bar.setOpts(height=[v if on else 0.0], brush=brush if on else _NOT_SENT_COLOR)
+            t = w["thresholds"].get(m, float("nan")) if w is not None else float("nan")
+            thr.setVisible(bool(on and np.isfinite(t)))
+            if np.isfinite(t):
+                thr.setPos(t)
+            text.setText(f"{v:.3g}" if on else "—")
+        if w is None:
+            why = "Before the first window."
+        elif w["paused"]:
+            why = "Paused by the operator: nothing sent."
+        elif w["gated"]:
+            why = "Outside the feedback conditions: nothing sent."
+        elif w["rejected"]:
+            why = "Rejected as an artifact: nothing sent."
+        else:
+            why = f"Window {w['index'] + 1}" + (", rewarded" if any(w["rewarded"].values()) else "")
+        if self._outputs == []:
+            why += ". The session had no OSC or LSL output: no display got these."
+        self._sent_note.setText(why)
+
+    # Debrief notes
+
+    @property
+    def debrief(self) -> list[dict]:
+        """The notes and marks added while replaying, oldest first.
+
+        Each is a dict: ``"onset"`` (seconds, as the windows' onsets),
+        ``"kind"`` (``"note"`` or ``"mark"``), ``"text"`` and ``"written"`` (when
+        it was added, ISO 8601).
+        """
+        return [dict(d) for d in self._debrief]
+
+    def add_note(self, text: str, t: Optional[float] = None) -> None:
+        """Add a note at ``t`` (the cursor if ``None``); no text makes a mark.
+
+        Saved at once in the session's file, under ``"debrief"``, when the
+        replay was opened from one.
+
+        Parameters
+        ----------
+        text : str
+            The note.
+        t : float | None
+            Seconds from the first window's onset; ``None`` for the cursor.
+        """
+        text = str(text).strip()
+        t = self._t if t is None else float(t)
+        if not np.isfinite(t):
+            raise ValueError(f"t must be a finite time, got {t}.")
+        t = float(np.clip(t, self._t_min, self._t_max))
+        self._debrief.append(
+            {
+                "onset": round(t, 3),
+                "kind": "note" if text else "mark",
+                "text": text,
+                "written": datetime.datetime.now().astimezone().isoformat(timespec="seconds"),
+            }
+        )
+        self._debrief.sort(key=lambda d: d["onset"])
+        self._debrief_changed()
+
+    def remove_note(self, index: int) -> None:
+        """Remove the note at ``index`` in :attr:`debrief`, and from the file."""
+        self._removed.add(_note_key(self._debrief.pop(index)))
+        self._debrief_changed()
+
+    def _add_typed_note(self) -> None:
+        self.add_note(self._note_edit.text())
+        self._note_edit.clear()
+        self._note_edit.clearFocus()  # space and the arrows play and step again
+
+    def _remove_selected(self) -> None:
+        row = self._note_list.currentRow()
+        if 0 <= row < len(self._debrief):
+            self.remove_note(row)
+
+    def _debrief_changed(self) -> None:
+        if self._path is not None:
+            self._save_debrief()
+        self._draw_debrief()
+
+    def _save_debrief(self) -> None:
+        tmp = self._path.with_name(self._path.name + ".tmp")
+        try:
+            # Read again: another replay of this session may have added notes,
+            # kept unless removed here.
+            payload = json.loads(self._path.read_text())
+            mine = {_note_key(d) for d in self._debrief}
+            for d in _read_debrief(payload):
+                key = _note_key(d)
+                if key not in mine and key not in self._removed:
+                    self._debrief.append(d)
+                    mine.add(key)
+            self._debrief.sort(key=lambda d: d["onset"])
+            payload["debrief"] = {
+                key: [d[key] for d in self._debrief] for key in ("onset", "kind", "text", "written")
+            }
+            # Written beside it and moved over it: a crash mid-write leaves the
+            # session's file whole.
+            tmp.write_text(json.dumps(payload, indent=2))
+            os.replace(tmp, self._path)
+        except (OSError, ValueError) as err:
+            tmp.unlink(missing_ok=True)
+            logger.warning("Debrief: could not save in %s (%s).", self._path.name, err)
+            self._note_hint.setText(f"Not saved: {err}. The notes stay in this window.")
+            return
+        self._note_hint.setText("Saved in the session's file.")
+        logger.info("Debrief: %d note(s) saved in %s", len(self._debrief), self._path.name)
+
+    def _draw_debrief(self) -> None:
+        for pi, line in getattr(self, "_debrief_lines", []):
+            pi.removeItem(line)
+        self._debrief_lines = []
+        first = self._feature_plots[-len(self._mods) - (self._snr is not None)]
+        for d in self._debrief:
+            for pi in self._feature_plots:
+                line = pg.InfiniteLine(
+                    d["onset"],
+                    pen=pg.mkPen(_DEBRIEF_COLOR, width=1.5, style=Qt.PenStyle.DashDotLine),
+                    label=(d["text"] or "mark")[:24] if pi is first else None,
+                    labelOpts={"position": 0.65, "color": _DEBRIEF_COLOR},
+                )
+                pi.addItem(line)
+                self._debrief_lines.append((pi, line))
+        self._note_list.clear()
+        for d in self._debrief:
+            self._note_list.addItem(f"{self._clock(d['onset'])}  {d['text'] or '(mark)'}")
+
+    # The window under the cursor, analysed
+
+    def _set_analysis(self, on: bool) -> None:
+        if not on:
+            for w in (self._psd, self._topo):
+                if w is not None:
+                    w.close()
+            self._psd = self._topo = None
+            return
+        from mne_rt.viz.psd_plot import PSDPlot
+        from mne_rt.viz.topomap_plot import TopomapPlot
+
+        info = self._raw.info
+        self._psd = PSDPlot(info, display_smoothing=1.0)
+        if self._baseline is not None:
+            n = int(round(float(self._meta.get("winsize_s") or 1.0) * info["sfreq"]))
+            self._psd.set_baseline(self._baseline, n_times=n)
+        # Dropped after Qt finished closing it, not inside its closeEvent: the last
+        # reference gone there would delete the widget mid-close.
+        self._psd.closed.connect(
+            lambda: QTimer.singleShot(0, lambda: self._analysis_closed("_psd"))
+        )
+        self._psd.show()
+        locs = np.array([ch["loc"][:3] for ch in info["chs"]])
+        if np.any(np.isfinite(locs).all(axis=1) & (np.abs(locs).sum(axis=1) > 0)):
+            self._topo = TopomapPlot(info, info["sfreq"])
+            self._topo.closed.connect(
+                lambda: QTimer.singleShot(0, lambda: self._analysis_closed("_topo"))
+            )
+            self._topo.show()
+        self._analysed = None
+        self._analyse_window()
+
+    def _analysis_closed(self, which: str) -> None:
+        view = getattr(self, which)
+        if view is not None and view.isVisible():  # reopened since
+            return
+        setattr(self, which, None)
+        if self._psd is None and self._topo is None:
+            self._analyse.blockSignals(True)
+            self._analyse.setChecked(False)
+            self._analyse.blockSignals(False)
+
+    def _analyse_window(self) -> None:
+        """Push the raw of the window under the cursor, when it changed."""
+        w = self.window_at()
+        if w is None or w["index"] == self._analysed:
+            return
+        k = w["index"]
+        sf = self._raw_sf
+        i0 = int(round((self._win_t0[k] - self._raw_offset) * sf))
+        i1 = int(round((self._win_t1[k] - self._raw_offset) * sf))
+        self._analysed = k
+        title = f"window {k + 1} at {self._clock(self._win_t0[k])}"
+        if i0 < 0 or i1 > self._raw.n_times or i1 - i0 < 2:
+            # Not left showing the previous window under this one's name.
+            for view, name in ((self._psd, "Power spectrum"), (self._topo, "Topomap")):
+                if view is not None:
+                    view.setWindowTitle(f"MNE-RT — {name}, {title}: outside the saved raw")
+            self._status.showMessage(f"Window {k + 1} is outside the saved raw.")
+            return
+        data = self._raw.get_data(start=i0, stop=i1)
+        for view, name in ((self._psd, "Power spectrum"), (self._topo, "Topomap")):
+            if view is not None:
+                view.push(data)
+                view.setWindowTitle(f"MNE-RT — {name}, {title}")
+
     def closeEvent(self, event) -> None:  # noqa: N802 (Qt's name)
         self._timer.stop()
+        self._analysis_timer.stop()
+        self._set_analysis(False)
         self.closed.emit()
         super().closeEvent(event)
