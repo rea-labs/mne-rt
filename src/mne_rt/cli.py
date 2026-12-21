@@ -29,6 +29,7 @@ import logging
 import os
 import sys
 import textwrap
+from pathlib import Path
 
 
 class _ConsoleHandler(logging.Handler):
@@ -484,15 +485,17 @@ def _add_replay_parser(sub):
         description=textwrap.dedent("""\
             Scrub or play through a session saved by 'mne-rt run': its features,
             rewards, markers and operator events, and its raw signal when saved
-            (--save raw). Given several, compare them: the runs stacked on one
-            time axis, with each run's reward rate in each condition.
+            (--save raw). Given several, or a subject's folder, compare them: the
+            runs stacked on one time axis (or overlaid), each with its block
+            averages, and the reward rate and regulation effect (task minus
+            rest) over the runs.
         """),
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     p.add_argument(
         "session",
         nargs="+",
-        help="The session's beh/<stem>_beh.json; several to compare runs.",
+        help="The session's beh/<stem>_beh.json; several, or a subject's folder, to compare runs.",
     )
     p.add_argument(
         "--raw",
@@ -529,6 +532,47 @@ def _add_replay_parser(sub):
     )
     p.add_argument(
         "--width", type=int, default=None, help="With --export: the clip's width in pixels."
+    )
+    p.add_argument(
+        "--task",
+        default=None,
+        help="With several runs: the condition regulated in (default: guessed).",
+    )
+    p.add_argument(
+        "--rest",
+        default=None,
+        help="With several runs: the condition compared with (default: 'rest').",
+    )
+    p.add_argument(
+        "--transfer",
+        nargs="+",
+        default=None,
+        metavar="RUN",
+        help="With several runs: the transfer runs (no feedback), by label (run 3) or file.",
+    )
+    p.add_argument(
+        "--reference",
+        choices=["recorded", "baseline"],
+        default="recorded",
+        help="With several runs: values as recorded, or as the change from each run's baseline.",
+    )
+    p.add_argument(
+        "--layout",
+        choices=["stacked", "overlay"],
+        default="stacked",
+        help="With several runs: a row per run, or every run on one plot.",
+    )
+    p.add_argument(
+        "--align",
+        default=None,
+        metavar="CONDITION",
+        help="With several runs: count each run's time from its first block of this condition.",
+    )
+    p.add_argument(
+        "--bids-task",
+        default=None,
+        metavar="TASK",
+        help="With a subject's folder: the BIDS task whose runs to compare.",
     )
     return p
 
@@ -787,6 +831,27 @@ def _add_run_parser(sub):
         metavar="NAME",
         default="MNE_RT",
         help="LSL outlet stream name (default: MNE_RT).  Only used with --lsl-output.",
+    )
+    p.add_argument(
+        "--monitor",
+        type=int,
+        default=None,
+        metavar="PORT",
+        help="Serve the session's state read-only at http://HOST:PORT/state, for an "
+        "operator outside the room.",
+    )
+    p.add_argument(
+        "--monitor-host",
+        default="127.0.0.1",
+        metavar="HOST",
+        help="With --monitor: the address to listen on (default 127.0.0.1, this machine "
+        "only; 0.0.0.0 for every network it is on).",
+    )
+    p.add_argument(
+        "--monitor-token",
+        default=None,
+        metavar="TOKEN",
+        help="With --monitor: a token each request must carry (?token=TOKEN).",
     )
     p.add_argument(
         "--smoothing",
@@ -1503,18 +1568,54 @@ def _cmd_replay(args) -> None:
     from mne_rt.viz import SessionReplay
 
     app = QApplication.instance() or QApplication(sys.argv)
-    if len(args.session) > 1:
+    folder = len(args.session) == 1 and Path(args.session[0]).is_dir()
+    if len(args.session) > 1 or folder:
         from mne_rt.viz import RunComparison
 
         if args.export or args.raw or args.baseline:
             raise SystemExit("mne-rt replay: --export, --raw and --baseline take one session.")
+        if args.bids_task and not folder:
+            raise SystemExit("mne-rt replay: --bids-task picks a subject's runs; give its folder.")
+        # A transfer run named by its file is its position (from_subject's own,
+        # for a folder).
+        files = [] if folder else [str(Path(f).resolve()) for f in args.session]
+        transfer = [
+            files.index(str(Path(t).resolve())) if str(Path(t).resolve()) in files else t
+            for t in args.transfer or []
+        ]
+        kwargs = dict(
+            task=args.task,
+            rest=args.rest,
+            transfer=transfer or None,
+            reference=args.reference,
+            layout=args.layout,
+            align=args.align,
+        )
         try:
-            win = RunComparison(args.session)
+            if folder:
+                win = RunComparison.from_subject(
+                    args.session[0], bids_task=args.bids_task, **kwargs
+                )
+            else:
+                win = RunComparison(args.session, **kwargs)
         except (OSError, ValueError) as err:
             raise SystemExit(f"mne-rt replay: {err}") from None
         win.show()
         app.exec()
         return
+    if (
+        args.task
+        or args.rest
+        or args.transfer
+        or args.reference != "recorded"
+        or args.layout != "stacked"
+        or args.align
+        or args.bids_task
+    ):
+        raise SystemExit(
+            "mne-rt replay: --task, --rest, --transfer, --reference, --layout, --align and "
+            "--bids-task compare runs."
+        )
     win = SessionReplay(args.session[0], raw=args.raw, baseline=args.baseline, speed=args.speed)
     win.show()
     if args.export:
@@ -1666,6 +1767,17 @@ def _cmd_run(args) -> None:
         lsl_sender = LSLSender(stream_name=getattr(args, "lsl_stream_name", "MNE_RT"))
         _say.info(f"LSL output -> stream '{lsl_sender.stream_name}'")
 
+    monitor = None
+    if getattr(args, "monitor", None) is not None:
+        from mne_rt.monitor import SessionMonitor
+
+        try:
+            monitor = SessionMonitor(args.monitor, host=args.monitor_host, token=args.monitor_token)
+        except (OSError, ValueError) as err:
+            _say.error(f"ERROR: --monitor: {err}")
+            sys.exit(1)
+        _say.info(f"Session page -> {monitor.page_url}  (state: {monitor.url})")
+
     protocol = _build_protocol_from_args(args)
 
     # Epoch plot windows (RTEpochs side-channel)
@@ -1772,7 +1884,7 @@ def _cmd_run(args) -> None:
                 operator=args.operator,
             ),
             viewer_options={"brain": {"surf": args.surf}},
-            outputs=[s for s in (osc_sender, lsl_sender) if s is not None],
+            outputs=[s for s in (osc_sender, lsl_sender, monitor) if s is not None],
             protocol=protocol,
             gate_conditions=args.gate,
             verbose=args.verbose,
@@ -1785,6 +1897,8 @@ def _cmd_run(args) -> None:
             osc_sender.close()
         if lsl_sender is not None:
             lsl_sender.close()
+        if monitor is not None:
+            monitor.close()
 
     _say.info(f"Session complete.  Data saved to: {nf.subject_dir}")
 

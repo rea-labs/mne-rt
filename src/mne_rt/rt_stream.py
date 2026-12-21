@@ -132,6 +132,14 @@ def _edge_snapshot(value: EdgeValues, t: float) -> dict:
 # How long record_main waits, past the end of a run, for the acquisition thread
 # to stop before it saves the session without it.
 _ACQ_STOP_TIMEOUT = 10.0
+# The windows a SessionMonitor serves for each feature's trace.
+_MONITOR_RECENT = 120
+# How long a baseline waits for a stream that has stopped sending samples.
+_BASELINE_GRACE = 10.0
+# At most this many baseline windows, and this many seconds in all, give the
+# features' reference: enough for a mean and spread, and a bounded wait at the end.
+_BASELINE_REF_WINDOWS = 60
+_BASELINE_REF_SECONDS = 5.0
 
 # How many times faster than real time the in-memory streams, and sessions on
 # them, run. Always 1 in use; the test suite raises it (the `fast_clock` fixture).
@@ -195,6 +203,42 @@ def _free_closed_windows() -> None:
         QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
         QCoreApplication.processEvents()
     logger.debug("Freed the session's windows in %.0f ms.", (time.perf_counter() - t0) * 1e3)
+
+
+_OPEN_ATTEMPT = 4.0  # s; a mock stream opens in about 1-2 s
+
+
+def _connect_own_stream(make, timeout: float, **connect_kwargs):
+    """Connect to a stream this session's mock player publishes, within ``timeout``.
+
+    liblsl can leave an inlet's opening hanging (about one in five here) while a
+    new inlet opens at once. The player is known to be running, so an attempt
+    that hangs is given up for a fresh one until the time runs out.
+    """
+    deadline = time.monotonic() + timeout
+    while True:
+        stream = make()
+        left = deadline - time.monotonic()
+        try:
+            stream.connect(timeout=max(0.1, min(left, _OPEN_ATTEMPT)), **connect_kwargs)
+            return stream
+        except (TimeoutError, RuntimeError) as err:
+            # Not found yet (mne-lsl's RuntimeError) is waited for as a hang is.
+            if isinstance(err, RuntimeError) and "0 were found" not in str(err):
+                raise
+            if deadline - time.monotonic() <= 0.5:
+                raise
+            logger.debug("Opening %r failed (%s); trying again.", stream.name, err)
+            # Destroyed before the next opens: while a hung inlet lives, a new one
+            # hangs too. mne-lsl's own destructor, safe to call twice.
+            inlet = getattr(stream, "_inlet", None)
+            if inlet is not None:
+                try:
+                    inlet._del()
+                except Exception:
+                    logger.debug("Destroying a hung inlet failed.", exc_info=True)
+        del stream
+        gc.collect()
 
 
 def _wait_until_visible(name: str, source_id: str, timeout: float) -> None:
@@ -988,6 +1032,27 @@ class MarkerArrayStream:
         return data, ts
 
 
+class _FreshSamples:
+    """A stream's samples once each, as they arrive, from the first read on.
+
+    By the stream's own count of new samples, not by timestamp: jitter in the
+    timestamps, a clock that goes back, and the zeros of a buffer not yet
+    filled change nothing. Each read takes the window's last ``n_new``
+    samples; what arrived beyond the window was missed, and is counted.
+    """
+
+    def __init__(self, nf, winsize: float) -> None:
+        self._nf, self._winsize = nf, winsize
+        self.missed = 0
+        nf._read_new(winsize)  # what is there already came before the call
+
+    def read(self) -> tuple[np.ndarray, np.ndarray]:
+        data, ts, n_new = self._nf._read_new(self._winsize)
+        k = min(int(n_new), data.shape[1])
+        self.missed += int(n_new) - k
+        return data[:, data.shape[1] - k :], np.asarray(ts)[len(ts) - k :]
+
+
 class RTStream(ModalityMixin):
     """Real-time Real-time M/EEG session controller.
 
@@ -1452,10 +1517,7 @@ class RTStream(ModalityMixin):
         elif stream_source_id is not None:
             stream = Stream(bufsize=self.bufsize, source_id=stream_source_id)
         elif mock_lsl:
-            # By name too: the player publishes the recording's annotations as
-            # a second stream with the same source_id, and matching the source_id
-            # alone connected to either one at random.
-            stream = Stream(bufsize=self.bufsize, name=mock_name, source_id=self.source_id)
+            stream = None  # connected below, by _connect_own_stream
         else:
             # A live device with no identifier given: the one signal stream on
             # the network. Matching self.source_id here, as before, could only
@@ -1463,11 +1525,22 @@ class RTStream(ModalityMixin):
             stream = Stream(bufsize=self.bufsize, **_find_signal_stream(timeout))
 
         try:
-            stream.connect(
-                acquisition_delay=acquisition_delay,
-                processing_flags=processing_flags,
-                timeout=timeout,
-            )
+            if mock_lsl:
+                # By its name alone, which is its own. With the source_id as well,
+                # mne-lsl splits the timeout between two lookups, and the second
+                # finds the player's annotations stream (same source_id) and drops it.
+                stream = _connect_own_stream(
+                    lambda: Stream(bufsize=self.bufsize, name=mock_name),
+                    timeout,
+                    acquisition_delay=acquisition_delay,
+                    processing_flags=processing_flags,
+                )
+            else:
+                stream.connect(
+                    acquisition_delay=acquisition_delay,
+                    processing_flags=processing_flags,
+                    timeout=timeout,
+                )
         except BaseException:
             if mock_lsl:  # the player this call started: not left publishing
                 self._stop_mock_player()
@@ -1826,10 +1899,11 @@ class RTStream(ModalityMixin):
                 f"`bufsize` is a number of markers and must be a positive integer; got {bufsize!r}."
             )
         self._teardown_marker_stream()
-        stream = Stream(
-            bufsize=int(bufsize), name=f"{self._mock_name}-annotations", source_id=self.source_id
+        stream = _connect_own_stream(
+            lambda: Stream(bufsize=int(bufsize), name=f"{self._mock_name}-annotations"),
+            timeout,
+            processing_flags="all",
         )
-        stream.connect(processing_flags="all", timeout=timeout)
         self._attach_marker_stream(stream, marker_id=None, ch_name=None, one_hot=True)
 
     @verbose
@@ -1990,9 +2064,15 @@ class RTStream(ModalityMixin):
         ------
         ValueError
             If ``winsize`` is larger than the stream's buffer.
+        RuntimeError
+            If the stream sends no samples at all.
 
         Notes
         -----
+        The baseline is the stream's samples as they arrive after the call,
+        each once: called right after connecting, it waits for them rather
+        than reading the empty buffer.
+
         Output files written under ``<subjects_dir>/sub-<ID>/ses-<session>/``:
 
         * ``eeg/sub-<ID>_ses-<session>_task-baseline_eeg.fif``
@@ -2018,13 +2098,41 @@ class RTStream(ModalityMixin):
         logger.info("Recording baseline (%.0f s) …", baseline_duration)
 
         _now, _wait = _session_timing(self.stream)
-        t_start = _now()
+        sfreq = float(self.rec_info["sfreq"])
+        n_target = max(1, int(round(baseline_duration * sfreq)))
+        # The whole buffer each read: a late wake-up loses nothing it still holds.
+        fresh = _FreshSamples(self, bufsize if bufsize is not None else winsize)
         chunks: list[np.ndarray] = []
-        while _now() < t_start + baseline_duration:
-            chunks.append(self._read_window(winsize)[0])
-            _wait(winsize)
+        n_have, last_new = 0, _now()
+        while n_have < n_target:
+            data, _ = fresh.read()
+            if data.shape[1]:
+                chunks.append(data)
+                n_have += data.shape[1]
+                last_new = _now()
+            elif _now() - last_new > _BASELINE_GRACE:
+                break  # the stream has stopped
+            _wait(winsize / 2)  # half a window: a late read still overlaps the last
 
-        data = np.concatenate(chunks, axis=1)
+        if not n_have:
+            raise RuntimeError(
+                f"The stream sent no samples in {_BASELINE_GRACE:g} s, so there is no "
+                "baseline. Check that it is streaming."
+            )
+        if n_have < n_target:
+            logger.warning(
+                "The stream sent %.1f s of the %.1f s baseline, then stopped; the "
+                "baseline is shorter.",
+                n_have / sfreq,
+                baseline_duration,
+            )
+        if fresh.missed:
+            logger.warning(
+                "%.2f s of the stream were not read while recording the baseline (the "
+                "computer was busy); the baseline joins the samples on either side.",
+                fresh.missed / sfreq,
+            )
+        data = np.concatenate(chunks, axis=1)[:, :n_target]
         # use_picks=False: the chunks hold every good channel, whatever the
         # `picks` of an earlier record_main.
         raw_baseline = RawArray(data, self._acquired_info(use_picks=False))
@@ -2154,22 +2262,22 @@ class RTStream(ModalityMixin):
         _now, _wait = _session_timing(self.stream)
         t_start = _now()
         chunks, stamps, markers = [], [], []
-        last = None
+        # Twice the wait, so a late wake-up leaves no gap.
+        fresh = _FreshSamples(self, min(2 * chunk, bufsize))
         while _now() < t_start + duration:
-            # Twice the wait, so a late wake-up leaves no gap.
-            data, ts = self._read_window(min(2 * chunk, bufsize))
-            if last is None and ts.size:
-                # The buffer holds data from before the call; keep what came after,
-                # measured on the stream's own clock.
-                last = float(ts[-1]) - (_now() - t_start)
-            new = ts > (last or 0.0)
-            if new.any():
-                chunks.append(data[:, new])
-                stamps.append(ts[new])
-                last = float(ts[new][-1])
+            data, ts = fresh.read()
+            if data.shape[1]:
+                chunks.append(data)
+                stamps.append(ts)
             markers += reader.poll()
             _wait(chunk)
         markers += reader.poll()
+        if fresh.missed:
+            logger.warning(
+                "%.2f s of the stream were not read during calibration (the computer "
+                "was busy); the recording joins the samples on either side.",
+                fresh.missed / sfreq,
+            )
         if not chunks:
             raise RuntimeError(
                 f"The stream delivered no data in {duration} s of calibration; check that "
@@ -2668,7 +2776,9 @@ class RTStream(ModalityMixin):
             Where each window's NF values are sent: any number of
             :class:`~mne_rt.osc.OSCSender` (broadcast over OSC) and
             :class:`~mne_rt.lsl_output.LSLSender` (an LSL outlet; faster and
-            more reliable than OSC for same-machine feedback) objects.
+            more reliable than OSC for same-machine feedback) objects; and
+            :class:`~mne_rt.monitor.SessionMonitor`, which serves the session's
+            state read-only over HTTP, for an operator outside the room.
 
             .. versionadded:: 1.4.0
                Replaces ``osc_sender`` and ``lsl_sender``.
@@ -2811,6 +2921,7 @@ class RTStream(ModalityMixin):
         track_snr = "snr" in o.track
         snr_frange = o.track.get("snr")
         osc_senders, lsl_senders = o.osc, o.lsl
+        monitors = o.monitors
         self.feedback_outputs = ["osc"] * bool(osc_senders) + ["lsl"] * bool(lsl_senders)
         save_raw, save_tsv = "raw" in o.save, "tsv" in o.save
         bad_channel_params = o.track.get("bad_channels")
@@ -3009,6 +3120,8 @@ class RTStream(ModalityMixin):
         # Leaving this pointing at the last instance's params would quietly hand
         # them to anything that read it at window time.
         self.params = None
+        # Computed after the session, which it must neither delay nor change.
+        self._baseline_ref, self._baseline_ref_note = None, "the session did not finish"
 
         # Visualization setup (main thread)
 
@@ -3950,7 +4063,7 @@ class RTStream(ModalityMixin):
                         _win_gated.append(0 if _in_gate else 1)
 
                     _n_total_windows[0] += 1
-                    if op_panel is not None:
+                    if op_panel is not None or monitors:
                         # 0 good, 1 flat (under a thousandth of the artifact limit),
                         # 2 noisy (over it); channels without a limit count as good.
                         _ptp = np.ptp(data, axis=1)
@@ -4034,6 +4147,7 @@ class RTStream(ModalityMixin):
                             nf_data[combined_name].append(float("nan"))
                             if combined_name in _proto_map:
                                 reward_data[combined_name].append(0.0)
+                        _win_crossed.append({})  # judged by none
                     else:
                         if track_snr:
                             from mne_rt.tools import compute_bandpower
@@ -4243,6 +4357,82 @@ class RTStream(ModalityMixin):
                 logger.debug("Acquisition failure traceback", exc_info=True)
             finally:
                 done_event.set()
+                # Here, so a session that ends any way at all, an error or an
+                # interrupt included, leaves its final state.
+                for _m in monitors:
+                    _m._detach()
+
+        if monitors:
+            _mon_names = list(self._acquired_ch_names())
+
+            def _monitor_state() -> dict:
+                # Read from the monitor's thread: each list is copied once, and
+                # the last items read, never changed.
+                t0 = _op_t_start[0]
+                verdicts = list(_win_crossed)
+                rates = {}
+                for m in _display_mods:
+                    seen = [bool(v[m]) for v in verdicts if m in v]
+                    rates[m] = float(np.mean(seen)) if seen else None
+                quality = _op_quality[0]
+                flat = noisy = []
+                if quality is not None and len(quality) == len(_mon_names):
+                    flat = [c for c, q in zip(_mon_names, quality) if q == 1]
+                    noisy = [c for c, q in zip(_mon_names, quality) if q == 2]
+                n_tot = _n_total_windows[0]
+                return {
+                    "status": "ended" if done_event.is_set() else "running",
+                    "subject": self.subject_id,
+                    "session": self.session,
+                    "run": run,
+                    "modalities": list(_display_mods),
+                    "duration_s": duration,
+                    "elapsed_s": 0.0 if t0 is None else min(_now() - t0, duration),
+                    "n_windows": n_tot,
+                    "feedback": {
+                        "paused": _op_paused.is_set(),
+                        "condition": _op_condition[0],
+                        "values": {
+                            m: nf_data[m][-1] if nf_data[m] else None for m in _display_mods
+                        },
+                        "thresholds": {
+                            m: getattr(_proto_map.get(m), "current_threshold", None)
+                            for m in _display_mods
+                        },
+                        "reward_rate": rates,
+                        "rewarded": {
+                            m: bool(verdicts[-1][m]) if verdicts and m in verdicts[-1] else None
+                            for m in _display_mods
+                        },
+                        # The last windows, for a page's trace: right-aligned, as
+                        # one list can be a window ahead of another mid-update.
+                        "recent": {
+                            m: {
+                                "values": list(nf_data[m][-_MONITOR_RECENT:]),
+                                "thresholds": list(threshold_data.get(m, [])[-_MONITOR_RECENT:]),
+                                "rewarded": [bool(v.get(m)) for v in verdicts[-_MONITOR_RECENT:]],
+                            }
+                            for m in _display_mods
+                        },
+                    },
+                    "quality": {
+                        "flat": flat,
+                        "noisy": noisy,
+                        "artifact_rate": (
+                            _n_artifact_windows[0] / n_tot
+                            if track_artifact_rate and n_tot
+                            else None
+                        ),
+                    },
+                    "n_markers": len(_markers),
+                    "operator": [
+                        {"t_s": t - t0 if t0 is not None else None, "kind": k, "text": x}
+                        for t, k, x in list(_op_events)
+                    ],
+                }
+
+            for _m in monitors:
+                _m._attach(_monitor_state)
 
         # Start acquisition thread
 
@@ -4611,6 +4801,10 @@ class RTStream(ModalityMixin):
         stop_event.set()
         acq_thread.join(timeout=_ACQ_STOP_TIMEOUT)
         abandoned = acq_thread.is_alive()
+        if not abandoned:  # else the thread may still be using the features
+            self._baseline_ref, self._baseline_ref_note = self._baseline_reference(
+                mods, nf_fns, precomps, signal_smoothing, normalized=zscore_normalize
+            )
         if abandoned:
             with _commit_lock:
                 _abandoned.set()
@@ -4834,6 +5028,12 @@ class RTStream(ModalityMixin):
         :func:`_si_scale`).
         """
         return self._get_data_si(winsize, exclude=() if all_channels else "bads")
+
+    def _read_new(self, winsize: float) -> tuple[np.ndarray, np.ndarray, int]:
+        """:meth:`_read_window`, and how many samples arrived since the last read."""
+        before = getattr(self, "_samples_arrived", 0)
+        data, ts = self._read_window(winsize)
+        return data, ts, getattr(self, "_samples_arrived", 0) - before
 
     def _get_data_si(
         self,
@@ -5360,6 +5560,67 @@ class RTStream(ModalityMixin):
         if self.notch_freq is None:
             return []
         return [float(f) for f in np.atleast_1d(self.notch_freq)]
+
+    def _baseline_reference(self, mods, fns, precomps, smoothing, *, normalized):
+        """Each feature over the baseline's windows, computed as the session
+        computes it, smoothing included: the reference a run is compared with.
+        Called after the session, so its feature calls change nothing it used.
+
+        Returns ``({modality: {"mean", "sd", "n_windows"} | None}, None)``, or
+        ``(None, why)`` when the baseline's values would not be the session's.
+        """
+        if getattr(self, "raw_baseline", None) is None:
+            return None, "no baseline was recorded"
+        if normalized:
+            return None, "the session's values are z-scores, the baseline's would not be"
+        if self.artifact_correction:
+            return None, (
+                f"the session's windows are corrected ({self.artifact_correction}), "
+                "the baseline is not"
+            )
+        try:
+            data = self._filtered_baseline()
+        except Exception as err:  # e.g. a channel analysed now that the baseline lacks
+            logger.debug("No baseline reference.", exc_info=True)
+            return None, f"the baseline could not be read as the session's windows ({err})"
+        n, hop = self.window_size_s, max(1, self.window_size_s // 2)
+        starts = list(range(0, data.shape[1] - n + 1, hop))[-_BASELINE_REF_WINDOWS:]
+        if not starts:
+            return None, "the baseline is shorter than one window"
+        ref: dict = {}
+        budget = _BASELINE_REF_SECONDS / max(1, len(mods))
+        for m, fn, pre in zip(mods, fns, precomps):
+            deadline = time.perf_counter() + budget
+            # A feature's state cells (lists) are copied: the session starts from its own.
+            pre = {k: list(v) if isinstance(v, list) else v for k, v in pre.items()}
+            values, ema = [], None
+            try:
+                for s in starts:
+                    v = float(fn(data[:, s : s + n], **pre)[0])
+                    ema = (
+                        v
+                        if ema is None or not np.isfinite(ema)
+                        else smoothing * v + (1 - smoothing) * ema
+                    )
+                    values.append(ema)
+                    if time.perf_counter() > deadline:
+                        break  # a slow feature: what it computed so far
+            except Exception:
+                logger.debug("No baseline reference for %s.", m, exc_info=True)
+                ref[m] = None
+                continue
+            v = np.asarray(values)
+            v = v[np.isfinite(v)]
+            ref[m] = (
+                {
+                    "mean": float(v.mean()),
+                    "sd": float(v.std(ddof=1)) if v.size > 1 else None,
+                    "n_windows": int(v.size),
+                }
+                if v.size
+                else None
+            )
+        return ref, None
 
     def _filtered_baseline(self) -> np.ndarray:
         """The baseline on the analysed channels, filtered as the session's stream
@@ -6266,6 +6527,9 @@ class RTStream(ModalityMixin):
                 and getattr(self, "_prefiltered_baseline", None) is self.raw_baseline
             ),
             "zscore_normalize": bool(getattr(self, "_zscore_normalize", False)),
+            # Each feature on the baseline, for RunComparison; or why there is none.
+            "baseline_reference": getattr(self, "_baseline_ref", None),
+            "baseline_reference_note": getattr(self, "_baseline_ref_note", None),
             # Unconditional: when every window is dropped this is the
             # only durable record of why the session came out empty.
             "n_short_windows": int(getattr(self, "n_short_windows", 0)),

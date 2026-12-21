@@ -1,5 +1,7 @@
 """Tests for the mne-rt command-line interface (parser only, no I/O)."""
 
+import socket
+
 import pytest
 
 from mne_rt.cli import _build_parser, _build_protocol_from_args
@@ -616,7 +618,49 @@ def test_replay_export_errors_are_one_line(parser, monkeypatch):
     assert closed
 
 
-def test_replay_of_several_sessions_compares_them(parser, monkeypatch):
+def test_run_serves_the_session_state_with_monitor(monkeypatch, tmp_path):
+    from mne_rt import RTStream, cli
+    from mne_rt.monitor import SessionMonitor
+
+    seen = {}
+
+    def record_main(self, **kw):
+        seen["outputs"] = kw.get("outputs")
+        seen["serving"] = seen["outputs"][0]._thread.is_alive()
+
+    for name in ("connect_to_lsl", "record_baseline", "save", "_disconnect"):
+        monkeypatch.setattr(RTStream, name, lambda self, *a, **k: None)
+    monkeypatch.setattr(RTStream, "record_main", record_main)
+    with socket.socket() as s:  # a free port
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+    run = ["run", "--subject", "s", "--subjects-dir", str(tmp_path), "--duration", "1"]
+    try:
+        cli.main(run + ["--monitor", str(port), "--monitor-token", "t"])
+    except SystemExit as exc:
+        pytest.fail(f"exited: {exc}")
+    (monitor,) = seen["outputs"]
+    assert isinstance(monitor, SessionMonitor) and seen["serving"]
+    assert monitor.port == port and monitor._token == "t"
+    assert not monitor._thread.is_alive()  # closed at the end
+
+
+def test_run_refuses_a_monitor_port_in_use(capsys, monkeypatch, tmp_path):
+    from mne_rt import RTStream, cli
+
+    for name in ("connect_to_lsl", "record_baseline", "save", "_disconnect"):
+        monkeypatch.setattr(RTStream, name, lambda self, *a, **k: None)
+    with socket.socket() as busy:
+        busy.bind(("127.0.0.1", 0))
+        busy.listen()
+        run = ["run", "--subject", "s", "--subjects-dir", str(tmp_path), "--duration", "1"]
+        with pytest.raises(SystemExit) as exc:
+            cli.main(run + ["--monitor", str(busy.getsockname()[1])])
+    assert exc.value.code == 1
+    assert "--monitor" in capsys.readouterr().err
+
+
+def test_replay_of_several_sessions_compares_them(parser, monkeypatch, tmp_path):
     pytest.importorskip("qtpy")
     from qtpy.QtWidgets import QApplication
 
@@ -625,8 +669,13 @@ def test_replay_of_several_sessions_compares_them(parser, monkeypatch):
     made = {}
 
     class _Runs:
-        def __init__(self, fnames):
-            made["fnames"] = fnames
+        def __init__(self, fnames, **kw):
+            made.clear()
+            made.update(fnames=fnames, **kw)
+
+        @classmethod
+        def from_subject(cls, path, **kw):
+            return cls(("subject", path), **kw)
 
         def show(self):
             pass
@@ -634,6 +683,30 @@ def test_replay_of_several_sessions_compares_them(parser, monkeypatch):
     monkeypatch.setattr(viz, "RunComparison", _Runs)
     monkeypatch.setattr(QApplication, "exec", lambda self: 0)
     cli._cmd_replay(parser.parse_args(["replay", "run-01_beh.json", "run-02_beh.json"]))
-    assert made == {"fnames": ["run-01_beh.json", "run-02_beh.json"]}
+    assert made == {
+        "fnames": ["run-01_beh.json", "run-02_beh.json"],
+        "task": None,
+        "rest": None,
+        "transfer": None,
+        "reference": "recorded",
+        "layout": "stacked",
+        "align": None,
+    }
+    files = ["run-01_beh.json", "run-02_beh.json", "run-03_beh.json"]
+    extra = ["--task", "up", "--rest", "rest", "--reference", "baseline"]
+    cli._cmd_replay(parser.parse_args(["replay", *files, *extra, "--transfer", files[2], "run 2"]))
+    assert made["transfer"] == [2, "run 2"]  # a file is its position
+    assert (made["task"], made["rest"], made["reference"]) == ("up", "rest", "baseline")
     with pytest.raises(SystemExit, match="take one session"):
         cli._cmd_replay(parser.parse_args(["replay", "a.json", "b.json", "--export", "c.mp4"]))
+    with pytest.raises(SystemExit, match="compare runs"):
+        cli._cmd_replay(parser.parse_args(["replay", "a.json", "--task", "up"]))
+    with pytest.raises(SystemExit, match="compare runs"):
+        cli._cmd_replay(parser.parse_args(["replay", "a.json", "--layout", "overlay"]))
+    with pytest.raises(SystemExit, match="give its folder"):
+        cli._cmd_replay(parser.parse_args(["replay", "a.json", "b.json", "--bids-task", "nf"]))
+    # A subject's folder: every run of it, overlaid and aligned as asked.
+    args = ["replay", str(tmp_path), "--bids-task", "nf", "--layout", "overlay", "--align", "up"]
+    cli._cmd_replay(parser.parse_args(args))
+    assert made["fnames"] == ("subject", str(tmp_path)) and made["bids_task"] == "nf"
+    assert (made["layout"], made["align"]) == ("overlay", "up")

@@ -13,6 +13,15 @@ Version 1.4.0
 Enhancements
 ^^^^^^^^^^^^
 
+- :class:`~mne_rt.viz.RunComparison` shows each run's block averages and its regulation effect (task minus rest, as
+  Cohen's d) over the runs with its slope, marks transfer runs, and can show each run as its change from its baseline.
+- :class:`~mne_rt.viz.RunComparison` can overlay the runs on one plot, align them on their first block of a condition,
+  open every run of a subject (:meth:`~mne_rt.viz.RunComparison.from_subject`), and save its figure and table.
+- A session saves each feature's mean and SD on the baseline, the reference
+  :class:`~mne_rt.viz.RunComparison` compares runs on different days with.
+- :class:`~mne_rt.SessionMonitor` (``outputs=[SessionMonitor(8765)]``, ``mne-rt run --monitor 8765``) serves a
+  session's state read-only over HTTP, and a page that shows it in a browser, for an operator outside the
+  shielded room; it needs no new dependency.
 - :class:`~mne_rt.viz.RunComparison` (``mne-rt replay run-01_beh.json run-02_beh.json ...``) stacks several saved runs
   on one time axis, with each run's reward rate overall and in each condition.
 - :class:`~mne_rt.viz.SessionReplay` exports a clip of the session as an MP4 or a GIF
@@ -97,6 +106,11 @@ Enhancements
 Bug fixes
 ^^^^^^^^^
 
+- ``connect_to_lsl(mock_lsl=True)`` and :meth:`~mne_rt.RTStream.connect_mock_markers` no longer time out at random:
+  they look the player's streams up by name alone, and give up an opening that hangs for a new one.
+- :meth:`~mne_rt.RTStream.record_baseline` called right after connecting no longer saves seconds of zeros from the
+  stream's empty buffer, which lowered everything fitted on the baseline. It and
+  :meth:`~mne_rt.RTStream.record_calibration` keep each sample that arrives after the call once, and say what they missed.
 - :class:`~mne_rt.viz.TopomapPlot`'s maps no longer depend on the data's units: at EEG band powers MNE's interpolation
   stopped early and drew them a few percent off.
 - The operator panel's End button no longer reads "Click again to end" once the session has ended.
@@ -254,6 +268,8 @@ API changes
 Documentation
 ^^^^^^^^^^^^^
 
+- Two study-design examples: a sham-controlled study over two sessions with transfer runs, saved in BIDS and analysed offline, and a crossover comparing a fixed and an adaptive threshold.
+- The :ref:`visualization` page is a gallery of the viewers in five groups, each card saying what the viewer shows and when to use it, and each viewer has a page of its own.
 - New tutorial :ref:`tut-measure-latency`: a session's loop latency and each modality's time per
   window, measured and plotted.
 - The :ref:`latency` page shows the distribution of the loop's latency for each chunk size and
