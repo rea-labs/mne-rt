@@ -13,6 +13,9 @@ Version 1.4.0
 Enhancements
 ^^^^^^^^^^^^
 
+- :meth:`~mne_rt.RTStream.record_main` takes one protocol per condition (``protocol={"scp": {"negativity": ...,
+  "positivity": ...}}``), and ``scp`` with ``baseline="trial"`` gives each window's shift from the trial's start, for
+  SCP training; see the :ref:`SCP training example <sphx_glr_auto_examples_neurofeedback_ex_scp_training.py>`.
 - :class:`~mne_rt.viz.RunComparison` shows each run's block averages and its regulation effect (task minus rest, as
   Cohen's d) over the runs with its slope, marks transfer runs, and can show each run as its change from its baseline.
 - :class:`~mne_rt.viz.RunComparison` can overlay the runs on one plot, align them on their first block of a condition,
@@ -108,6 +111,8 @@ Enhancements
 Bug fixes
 ^^^^^^^^^
 
+- A rewarded window whose reward magnitude was 0 (a protocol's first window, say) was read as not rewarded in the saved files, the session replay, the run comparison, the report and the operator panel.
+  Sessions now save whether each window was rewarded, as ``rewarded_<modality>`` and ``nf.rewarded_data``.
 - ``connect_to_lsl(mock_lsl=True)`` and :meth:`~mne_rt.RTStream.connect_mock_markers` no longer time out at random:
   they look the player's streams up by name alone, and give up an opening that hangs for a new one.
 - :meth:`~mne_rt.RTStream.record_baseline` called right after connecting no longer saves seconds of zeros from the
@@ -270,6 +275,7 @@ API changes
 Documentation
 ^^^^^^^^^^^^^
 
+- Two examples on source space: why source power separates left and right occipital alpha that every electrode mixes, and how many epochs an evoked response needs before its source estimate stands out from the noise.
 - Two study-design examples: a sham-controlled study over two sessions with transfer runs, saved in BIDS and analysed offline, and a crossover comparing a fixed and an adaptive threshold.
 - The :ref:`visualization` page is a gallery of the viewers in five groups, each card saying what the viewer shows and when to use it, and each viewer has a page of its own.
 - New tutorial :ref:`tut-measure-latency`: a session's loop latency and each modality's time per
