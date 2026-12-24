@@ -4556,6 +4556,7 @@ class RTStream(ModalityMixin):
                             _warm = not zscore_normalize or all(
                                 _z_n[m] >= zscore_warmup for m in mods
                             )
+                            _snap = None
                             if _warm:
                                 _snap = {m: nf_data[m][-1] for m in mods}
                                 try:
@@ -4571,10 +4572,18 @@ class RTStream(ModalityMixin):
                                     _snap = None  # no parts of a value not computed
                             else:
                                 _mixed = 0.0
-                            if _warm and _snap is not None and nf_plot is not None:
+                            if _snap is not None and nf_plot is not None:
                                 _parts = _combiner_parts(combiner, _snap, mods)
                             nf_data[combined_name].append(_mixed)
-                            if _warm and _feedback_on and _active.get(combined_name) is not None:
+                            if (
+                                _snap is not None
+                                and not (
+                                    isinstance(combiner, ZScoredNormCombiner)
+                                    and not combiner._warmed_up
+                                )
+                                and _feedback_on
+                                and _active.get(combined_name) is not None
+                            ):
                                 _crossed, _mag = evaluate_protocol(
                                     _active[combined_name], _mixed, _t_proto
                                 )
@@ -6287,9 +6296,14 @@ class RTStream(ModalityMixin):
         montage); without them only the flat, variance and high-frequency noise
         criteria apply.
 
+        Without a band-pass (``bandpass_freq=None``) it warns first: slow
+        drifts and line noise stay in the windows the detector scores, so a
+        channel can look bad for its drift rather than for being bad.
+
         Examples
         --------
-        After the baseline, before the session::
+        After the baseline, before the session, on a stream made with
+        ``bandpass_freq=(1.0, 40.0)``::
 
             nf.record_baseline(baseline_duration=60)
             bads = nf.find_bad_channels()
@@ -6328,6 +6342,16 @@ class RTStream(ModalityMixin):
             raise ValueError(
                 f"The baseline holds {len(windows)} window(s) of {winsize} s; "
                 "find_bad_channels() needs at least 2."
+            )
+        if self.bandpass_freq is None:
+            warn(
+                "find_bad_channels() is running without a band-pass "
+                "(bandpass_freq=None), so slow drifts and line noise stay in "
+                "the windows it scores and can make a channel look bad. Set "
+                "bandpass_freq, for example (1.0, 40.0), to score filtered "
+                "windows instead.",
+                RuntimeWarning,
+                stacklevel=3,
             )
         params = {"history_windows": len(windows), **(detector_params or {})}
         detector = BadChannelDetector(

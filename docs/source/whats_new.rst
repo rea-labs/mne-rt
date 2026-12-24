@@ -72,7 +72,8 @@ Enhancements
   cross-validates and attaches a decoder; :func:`mne_rt.viz.check_decoder` shows the
   result with buttons to start feedback or calibrate again.
 - **Bad channels and windows in a session.** :meth:`~mne_rt.RTStream.find_bad_channels`
-  leaves channels found bad on the baseline out of the session, and ``record_main``'s
+  leaves channels found bad on the baseline out of the session (it warns without a
+  band-pass, where drift and line noise can make a channel look bad), and ``record_main``'s
   ``track`` takes ``"bad_windows"`` (windows outside a Riemannian potato get no
   feedback and are saved as ``n/a``) and ``"bad_channels"`` (channels going bad are
   reported). Missing values are now written as ``null`` in the JSON and ``n/a`` in
@@ -111,8 +112,18 @@ Enhancements
 Bug fixes
 ^^^^^^^^^
 
+- :func:`~mne_rt.tools.compute_bandpower` sums the spectrum's bins instead of integrating them with Simpson's rule, which gave a band
+  holding one bin no power and relative powers above 1 (``sensor_power``, ``band_ratio`` and the others built on it). Absolute values change slightly.
+- :meth:`~mne_rt.RTStream.record_main` no longer passes
+  :class:`~mne_rt.ZScoredNormCombiner` warmup placeholder zeros
+  (or ``0.0`` fallbacks from a failing ``combine()``) to the combined
+  protocol; evaluation now starts with the first computed value and still
+  runs for a genuine ``0.0`` after warmup.
 - A rewarded window whose reward magnitude was 0 (a protocol's first window, say) was read as not rewarded in the saved files, the session replay, the run comparison, the report and the operator panel.
   Sessions now save whether each window was rewarded, as ``rewarded_<modality>`` and ``nf.rewarded_data``.
+- :class:`~mne_rt.protocols.TransferProtocol` weights each new sample by ``adapt_rate`` consistently in
+  its mean and variance, so a small positive ``adapt_rate`` no longer shrinks the variance and inflates
+  z-scores.
 - ``connect_to_lsl(mock_lsl=True)`` and :meth:`~mne_rt.RTStream.connect_mock_markers` no longer time out at random:
   they look the player's streams up by name alone, and give up an opening that hangs for a new one.
 - :meth:`~mne_rt.RTStream.record_baseline` called right after connecting no longer saves seconds of zeros from the
@@ -275,9 +286,11 @@ API changes
 Documentation
 ^^^^^^^^^^^^^
 
+- A :ref:`roadmap` page: what is built and the larger goals ahead, as a tree.
 - :class:`~mne_rt.RTStream`'s reference lists what a session fills (``nf_data``, ``rewarded_data``, ``window_onsets``, the latencies, ...), with an example; :meth:`~mne_rt.RTStream.save` documents its saved columns and ``disconnect``.
 - Two examples on source space: why source power separates left and right occipital alpha that every electrode mixes, and how many epochs an evoked response needs before its source estimate stands out from the noise.
 - The references of the live viewers (:class:`~mne_rt.viz.NFPlot`, :class:`~mne_rt.viz.RawPlot`, :class:`~mne_rt.viz.BrainPlot`, ...) each have an example and describe every parameter, and no longer list Qt's event handlers (``closeEvent``, ...) as methods.
+- The complete neurofeedback session example's first alpha burst starts after the baseline, so the baseline that ERD/ERS is measured against no longer holds one.
 - Two study-design examples: a sham-controlled study over two sessions with transfer runs, saved in BIDS and analysed offline, and a crossover comparing a fixed and an adaptive threshold.
 - The references of :class:`~mne_rt.viz.SessionReplay`, :class:`~mne_rt.viz.RunComparison` and the ERP viewers (:class:`~mne_rt.viz.ButterflyPlot`, :class:`~mne_rt.viz.TFRPlot`, ...) describe every parameter, with examples, and no longer say the ERP viewers draw ``baseline``.
 - The references of :class:`~mne_rt.RTEpochs`, :class:`~mne_rt.ArrayStream` and :class:`~mne_rt.MarkerArrayStream` describe every parameter of their methods and what they return, with examples.
