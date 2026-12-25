@@ -74,9 +74,13 @@ def test_record_main_raises_when_acquisition_fails(tmp_path, array_info, monkeyp
 
 def test_failed_run_is_saved_with_whole_windows_only(tmp_path, array_info):
     """A window that fails part-way is rolled back: the second modality failing
-    must not leave the first one, the onsets or the counters a window ahead."""
+    must not leave the first one, the onsets, the counters or the protocol that
+    had already judged it a window ahead."""
     import json
 
+    from mne_rt.protocols import ThresholdProtocol
+
+    protocol = ThresholdProtocol(threshold=0.0, adaptive=True)
     nf = _make_rt_stream(tmp_path, montage="easycap-M1")
     try:
         nf.connect_to_array(
@@ -85,8 +89,14 @@ def test_failed_run_is_saved_with_whole_windows_only(tmp_path, array_info):
         nf.record_baseline(baseline_duration=1.0, winsize=0.5)
         nf._band_ratio = _failing_after(3, RuntimeError("second modality died"))
         with pytest.raises(RuntimeError, match="second modality died"):
-            nf.record_main(duration=5.0, modality=["sensor_power", "band_ratio"], **_HEADLESS)
+            nf.record_main(
+                duration=5.0,
+                modality=["sensor_power", "band_ratio"],
+                protocol={"sensor_power": protocol},
+                **_HEADLESS,
+            )
         assert {m: len(v) for m, v in nf.nf_data.items()} == {"sensor_power": 3, "band_ratio": 3}
+        assert protocol._n_evaluated == 3 and len(protocol._values_history) == 3
         assert len(nf.window_onsets) == len(nf.window_durations) == 3
         assert nf.n_total_windows == 3
         assert len(nf._raw_chunks) == 3  # the raw FIF ends on the same window
@@ -178,7 +188,7 @@ def test_ctrl_c_during_a_headless_run_stops_saves_and_reraises(tmp_path, array_i
 
     def interrupted_join(self, timeout=None):
         # The first wait on the acquisition thread only: the one that ends the run.
-        if getattr(self._target, "__name__", "") == "_acquire" and not pressed:
+        if self.name == "mne-rt-acquisition" and not pressed:
             pressed.append(True)
             time.sleep(1.0)  # a few windows in
             raise KeyboardInterrupt
@@ -415,21 +425,21 @@ def _run_with_combiner(tmp_path, array_info, combiner, duration=2.0, **kwargs):
 
 
 def test_nfplot_gets_each_modality_s_part_of_the_combined_value(tmp_path, array_info, monkeypatch):
-    from mne_rt import rt_stream
+    from mne_rt import _acquisition
     from mne_rt.combiners import WeightedSumCombiner
 
     combiner = WeightedSumCombiner(weights={"sensor_power": 1.0, "hjorth": 3.0})
     # Each warm window's parts, as computed: what the display draws depends
     # on how many frames its pump gets in, which a slow machine makes few.
     computed = []
-    real_parts = rt_stream._combiner_parts
+    real_parts = _acquisition._combiner_parts
 
     def _parts(comb, values, mods):
         parts = real_parts(comb, values, mods)
         computed.append((comb.combine(values), parts))
         return parts
 
-    monkeypatch.setattr(rt_stream, "_combiner_parts", _parts)
+    monkeypatch.setattr(_acquisition, "_combiner_parts", _parts)
     pushed = []
     real_push = viz.NFPlot.push
 
@@ -1591,8 +1601,11 @@ def _operator_session(tmp_path, monkeypatch, act, *, viewers=("operator",), bloc
     from mne_rt.protocols import ThresholdProtocol
 
     class _Spy(viz.OperatorPanel):
+        n_windows = 0
+
         def update(self, *, elapsed, **kw):
             super().update(elapsed=elapsed, **kw)
+            self.n_windows = kw["n_windows"]
             act(self, elapsed)
 
     class _NF(viz.NFPlot):
@@ -1640,12 +1653,17 @@ def _operator_session(tmp_path, monkeypatch, act, *, viewers=("operator",), bloc
 def test_the_operator_panel_pauses_marks_notes_and_ends_the_session(tmp_path, monkeypatch):
     import json
 
+    # By window count, not elapsed time: a slow runner analyses fewer windows
+    # per second, and paused windows must exist before the end.
+    paused_at = []
+
     def act(panel, elapsed):
-        if elapsed > 1.5 and not panel._paused:
+        if panel.n_windows >= 2 and not panel._paused:
             panel.markRequested.emit("blink")
             panel.noteAdded.emit("participant moved")
             panel._toggle_pause()
-        elif elapsed > 3.0 and not panel._ended:
+            paused_at.append(panel.n_windows)
+        elif paused_at and panel.n_windows >= paused_at[0] + 3 and not panel._ended:
             panel.endRequested.emit()
             panel.set_ended()
 
@@ -1654,11 +1672,11 @@ def test_the_operator_panel_pauses_marks_notes_and_ends_the_session(tmp_path, mo
     kinds = [k for _, k, _ in nf.operator_events]
     assert kinds == ["mark", "note", "pause", "end"]
     assert nf.operator_events[0][2] == "blink"
-    t_pause = nf.operator_events[2][0]
     onsets = np.asarray(nf.window_onsets)
     assert onsets[-1] - onsets[0] < 10.0  # ended well before the 20 s
-    paused = onsets > t_pause + 0.6  # windows starting after the pause took effect
-    assert paused.any()
+    paused = np.asarray(nf.window_paused) > 0
+    assert paused.any() and not paused[0]
+    assert np.all(paused[np.argmax(paused) :])  # paused from then on, to the end
     rewards = np.asarray(nf.reward_data["sensor_power"])
     assert not rewards[paused].any()  # threshold 0: every window before was rewarded
     assert rewards[~paused].any()
