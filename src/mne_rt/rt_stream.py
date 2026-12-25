@@ -62,7 +62,12 @@ from mne_rt import _record_options
 from mne_rt._logging import logger, set_log_level, verbose
 from mne_rt._montage import builtin_montage
 from mne_rt._naming import MODALITY_SEP, osc_address_name, parse_modality, split_modality
-from mne_rt._stats import ema_variance, zscore
+from mne_rt._stats import (
+    discounted_welford,
+    discounted_welford_seed,
+    discounted_welford_std,
+    zscore,
+)
 from mne_rt.combiners import GeometricMeanCombiner, ZScoredNormCombiner
 from mne_rt.decoding import RTDecode
 from mne_rt.modalities import EdgeValues, ModalityMixin
@@ -70,7 +75,6 @@ from mne_rt.protocols._utils import evaluate_protocol, judged_threshold, needs_t
 from mne_rt.tools import (
     _compute_inv_operator,
     create_blink_template,
-    get_params,
 )
 from mne_rt.tools.adaptive_gedai import AdaptiveMultibandGEDAIDenoiser, _CausalGEDAIWindow
 from mne_rt.tools.asr import ASRDenoiser
@@ -79,6 +83,7 @@ from mne_rt.tools.gedai import GEDAIDenoiser
 from mne_rt.tools.lms import AdaptiveLMSFilter
 from mne_rt.tools.maxwell import RTMaxwellFilter
 from mne_rt.tools.orica import ORICA
+from mne_rt.tools.tools import _get_params
 from mne_rt.viz._brain_data import N_ICO5, to_display
 
 if TYPE_CHECKING:  # the viewers need Qt: imported where record_main opens them
@@ -1311,8 +1316,12 @@ class RTStream(ModalityMixin):
     save_nf_signal : bool, default True
         Save extracted feature time-series as JSON.
     config_file : str | None, default None
-        Path to a YAML configuration file.  ``None`` uses the bundled
-        default (``config_methods.yml``).
+        A YAML file whose ``NF_modality`` entries replace the defaults of the
+        modalities it lists. ``None`` uses MNE-RT's defaults.
+
+        .. deprecated:: 1.4
+           ``config_file`` will be removed in 1.6; pass ``modality_params``
+           to :meth:`record_main` instead.
     verbose : bool | str | None, default None
         Verbosity level.  Mirrors MNE's convention:
         ``True``/``"INFO"`` → informational, ``False``/``"WARNING"`` →
@@ -1528,14 +1537,17 @@ class RTStream(ModalityMixin):
         if not isinstance(save_nf_signal, bool):
             raise ValueError("`save_nf_signal` must be a boolean.")
 
-        if config_file is None:
-            # The packaged copy; in a source tree without pip install, the repo root's.
-            _bundled = _PKG_DIR / "config_methods.yml"
-            config = _bundled if _bundled.is_file() else _REPO_ROOT / "config_methods.yml"
-        elif config_file.endswith(".yml") and Path(config_file).is_file():
+        config = None
+        if config_file is not None:
+            if not (str(config_file).endswith(".yml") and Path(config_file).is_file()):
+                raise ValueError("`config_file` must be None or a valid .yml file path.")
+            warn(
+                "`config_file` is deprecated and will be removed in 1.6; pass the "
+                "parameters to change as `record_main(modality_params=...)` instead.",
+                FutureWarning,
+                stacklevel=2,
+            )
             config = Path(config_file)
-        else:
-            raise ValueError("`config_file` must be None or a valid .yml file path.")
 
         self.subject_id = subject_id
         self.session = session
@@ -2811,8 +2823,8 @@ class RTStream(ModalityMixin):
         duration : float
             Total recording length in seconds.
         modality : str | list of str, default "sensor_power"
-            NF feature(s) to extract.  Must match keys in
-            ``config_methods.yml``.  Multiple modalities are extracted in
+            NF feature(s) to extract, by name (each one's defaults are on the
+            :ref:`modalities` page).  Multiple modalities are extracted in
             parallel.  Available modalities:
             ``"sensor_power"``, ``"band_ratio"``, ``"erd_ers"``,
             ``"laterality"``, ``"laterality_erd_ers"``, ``"hjorth"``,
@@ -2909,9 +2921,13 @@ class RTStream(ModalityMixin):
             During the first ``warmup`` windows the raw value is passed
             through unchanged; once warmup completes, each value is normalised
             as ``z = (x − μ) / σ`` where μ and σ are estimated from the warmup
-            windows. If ``alpha > 0`` the statistics are updated after every
-            window with an exponential moving average so the normaliser slowly
-            tracks drift.
+            windows. Each later window is scored against the statistics as
+            they stand, then folded in with a discounted Welford update when
+            ``alpha > 0``, so the normaliser slowly tracks drift while σ
+            keeps estimating the input variance (not prediction error). The
+            warmup weighs as its windows, or as ``1 / alpha`` windows when
+            that is more, so μ never moves by more than ``alpha`` of a
+            window's deviation.
 
             The estimate is scale-free: σ is used exactly as observed, whatever
             the feature's units, so band power (~1e-13 V²/Hz) and a connectivity
@@ -2926,8 +2942,9 @@ class RTStream(ModalityMixin):
             analysis window of a run tends to read low (the acquisition buffer
             is still filling), which inflates σ and shrinks every later z-score.
             Measured on synthetic EEG band power, the spread of the resulting
-            trace was ~0.5 at ``warmup=8`` and ~1.0 at 60. ``alpha`` is the EMA
-            forgetting factor for μ and σ, in [0, 1): ``0.0`` freezes them after
+            trace was ~0.5 at ``warmup=8`` and ~1.0 at 60. ``alpha`` is the
+            forgetting factor of the discounted Welford update for μ and σ,
+            in [0, 1): ``0.0`` freezes them after
             warmup (recommended for most NF protocols); values in [0.01, 0.1]
             add slow adaptation.
 
@@ -3422,7 +3439,7 @@ class RTStream(ModalityMixin):
 
         self.executor = ThreadPoolExecutor(max_workers=len(mods))
         self.mod_params_dict = {
-            s.name: get_params(self.config_file, s.base, self.modality_params, instance=s.name)
+            s.name: _get_params(self.config_file, s.base, self.modality_params, instance=s.name)
             for s in specs
         }
         precomps: list[dict] = []
@@ -4006,7 +4023,12 @@ class RTStream(ModalityMixin):
         _z_buf: dict[str, list] = {s.name: [] for s in specs}
         _z_n: dict[str, int] = {s.name: 0 for s in specs}
         _z_mean: dict[str, float] = {}
-        _z_var: dict[str, float] = {}
+        _z_w: dict[str, float] = {}  # discounted Welford weight, per modality
+        _z_m2: dict[str, float] = {}  # ... its M2 accumulator
+        _z_ssq: dict[str, float] = {}  # ... and sum of squared weights
+
+        def _z_std(mod: str) -> float:
+            return discounted_welford_std(_z_m2[mod], _z_w[mod], _z_ssq[mod])
 
         def _apply_zscore(mod: str, val: float) -> float:
             if not zscore_normalize:
@@ -4020,21 +4042,21 @@ class RTStream(ModalityMixin):
             if n == zscore_warmup:
                 buf = _z_buf[mod]
                 buf.append(val)
-                arr = np.array(buf, dtype=float)
-                _z_mean[mod] = float(arr.mean())
-                # ddof=1: these statistics are estimated from a finite baseline
-                # and used to standardise future, unseen values.
-                _z_var[mod] = float(arr.var(ddof=1))
+                _z_w[mod], _z_mean[mod], _z_m2[mod], _z_ssq[mod] = discounted_welford_seed(
+                    buf, zscore_alpha
+                )
                 _z_buf[mod] = []  # dead from here on; `_z_n` carries the count
-            elif zscore_alpha > 0.0:
-                # One `delta`, taken before the mean moves, so mean and variance
-                # advance on the same step.
-                delta = val - _z_mean[mod]
-                _z_var[mod] = ema_variance(_z_var[mod], delta, zscore_alpha)
-                _z_mean[mod] += zscore_alpha * delta
-            # No floor: a degenerate spread yields 0.0 rather than a value
-            # divided by an arbitrary constant. See mne_rt._stats.
-            return zscore(val, _z_mean[mod], math.sqrt(_z_var[mod]))
+                return zscore(val, _z_mean[mod], _z_std(mod))
+            # Score before folding the window in: a window already in the
+            # statistics pulls them towards itself, which bounds |z| at
+            # (1 - a) / sqrt(a). No floor: a degenerate spread yields 0.0
+            # rather than a value divided by an arbitrary constant.
+            z = zscore(val, _z_mean[mod], _z_std(mod))
+            if zscore_alpha > 0.0:
+                _z_w[mod], _z_mean[mod], _z_m2[mod], _z_ssq[mod] = discounted_welford(
+                    _z_w[mod], _z_mean[mod], _z_m2[mod], _z_ssq[mod], val, zscore_alpha
+                )
+            return z
 
         # Shared artifact-correction helper
 

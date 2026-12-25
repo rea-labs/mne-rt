@@ -112,6 +112,9 @@ Enhancements
 Bug fixes
 ^^^^^^^^^
 
+- Adaptive z-scoring (``normalize`` with ``alpha > 0``) overestimated the input variance by ``2/(2-alpha)``
+  and, by scoring a window after folding it in, could never pass ``|z| = (1-alpha)/sqrt(alpha)`` (2.85 at
+  ``alpha=0.1``). Each window is now scored first, then folded in with a discounted Welford update.
 - :func:`~mne_rt.tools.compute_bandpower` sums the spectrum's bins instead of integrating them with Simpson's rule, which gave a band
   holding one bin no power and relative powers above 1 (``sensor_power``, ``band_ratio`` and the others built on it). Absolute values change slightly.
 - :meth:`~mne_rt.RTStream.record_main` no longer passes
@@ -247,6 +250,10 @@ Bug fixes
 API changes
 ^^^^^^^^^^^
 
+- Each modality's defaults live in Python and are listed on the :ref:`modalities`
+  page; ``config_file=`` (:class:`~mne_rt.RTStream`, :func:`~mne_rt.tools.get_params`)
+  is deprecated until 1.6 in favour of ``modality_params``, and the bundled
+  ``config_methods.yml`` is gone.
 - :meth:`~mne_rt.RTEpochs.run` takes ``viewers=["erp"]``, as ``record_main``
   does; ``show_erp`` is deprecated and will be removed in 1.5.
 - :meth:`~mne_rt.RTStream.record_main` groups its options: ``viewers`` and
