@@ -7,6 +7,7 @@ sections and figures it is built from.
 from __future__ import annotations
 
 import datetime
+import html
 import json
 from pathlib import Path
 from typing import Any, Literal, Optional, Union
@@ -20,7 +21,7 @@ from mne.io import RawArray
 
 from mne_rt._logging import logger, verbose
 from mne_rt._naming import split_modality
-from mne_rt._saving import _matching_verdicts
+from mne_rt._saving import _judged_mask, _matching_verdicts
 from mne_rt.tools.bids_io import _build_bids_stem, describe_nf_columns, write_nf_beh_tsv
 from mne_rt.viz._labels import _label_for, _unit_for
 
@@ -169,20 +170,29 @@ class _ReportMixin:
 
     @staticmethod
     def _html_table(rows: list, *, header: Optional[tuple] = None) -> str:
-        """Render ``[(label, value), ...]`` as a plain, readable HTML table."""
+        """Render ``[(label, value), ...]`` as a plain, readable HTML table.
+
+        Cells are text, escaped: run labels, condition and channel names come
+        from the user and the recording.
+        """
         style = "border-collapse:collapse;margin:0.5em 0;font-size:0.95em"
         cell = "border:1px solid #ccc;padding:4px 10px"
         out = [f"<table style='{style}'>"]
         if header is not None:
             out.append(
                 "<tr>"
-                + "".join(f"<th style='{cell};text-align:left'>{h}</th>" for h in header)
+                + "".join(
+                    f"<th style='{cell};text-align:left'>{html.escape(str(h))}</th>" for h in header
+                )
                 + "</tr>"
             )
         for row in rows:
             out.append(
                 "<tr>"
-                + "".join(f"<td style='{cell}'>{'' if v is None else v}</td>" for v in row)
+                + "".join(
+                    f"<td style='{cell}'>{'' if v is None else html.escape(str(v))}</td>"
+                    for v in row
+                )
                 + "</tr>"
             )
         out.append("</table>")
@@ -362,6 +372,9 @@ class _ReportMixin:
                     hit = np.asarray(rewarded[mod], dtype=bool)[: len(vals)]
                 else:  # reward_data set by hand: a magnitude above 0
                     hit = np.asarray(rewards.get(mod, []), dtype=float)[: len(vals)] > 0
+                # Out of the windows judged, as the reward rates are.
+                mask = _judged_mask(self, mod)
+                n_judged = len(hit) if mask is None else int(np.sum(mask[: len(hit)]))
                 if hit.size and hit.any():
                     ax.plot(
                         t[: len(hit)][hit],
@@ -370,7 +383,7 @@ class _ReportMixin:
                         ms=5,
                         color="#c0392b",
                         zorder=4,
-                        label=f"rewarded ({int(hit.sum())}/{len(hit)})",
+                        label=f"rewarded ({int(hit.sum())}/{n_judged})",
                     )
                 judged = np.asarray(
                     (getattr(self, "threshold_data", {}) or {}).get(mod, []), dtype=float
@@ -621,7 +634,7 @@ class _ReportMixin:
                 notes.append(
                     self._report_note(
                         f"<b>No feedback was delivered.</b> Every one of the {n_total} "
-                        f"windows fell outside <code>gate_conditions={gate}</code>. Check "
+                        f"windows fell outside <code>gate_conditions={html.escape(str(gate))}</code>. Check "
                         "that the paradigm publishes the expected codes, and that both "
                         "streams are clock-synchronised if they come from different hosts.",
                         level="bad",
@@ -648,12 +661,12 @@ class _ReportMixin:
                 )
                 for name, n in sorted(counts.items(), key=lambda kv: -kv[1])
             ]
-            html = "".join(notes)
+            body = "".join(notes)
             if rows:
-                html += self._html_table(
+                body += self._html_table(
                     rows, header=("Condition", "Code", "Windows", "Share", "In gate")
                 )
-            html += self._html_table(
+            body += self._html_table(
                 [
                     ("Markers received", len(getattr(self, "markers", []) or [])),
                     ("Marker codes", ", ".join(f"{k}={v}" for k, v in meta["marker_id"].items())),
@@ -661,7 +674,7 @@ class _ReportMixin:
                     ("Windows withheld by the gate", n_withheld),
                 ]
             )
-            report.add_html(html, title="Gating", section="Markers", tags=("markers",))
+            report.add_html(body, title="Gating", section="Markers", tags=("markers",))
 
         # Data quality
         if include_quality:
