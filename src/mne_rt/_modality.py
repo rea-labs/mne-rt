@@ -2,10 +2,9 @@
 
 :class:`Modality` is the contract the session loop runs: :meth:`~Modality.prepare`
 once, before the session, with a :class:`SessionContext`; then one call per
-analysis window, bounded in cost. The built-in modalities still live as
-``_<name>`` / ``_<name>_prep`` methods on :class:`~mne_rt.modalities.ModalityMixin`
-and reach the loop through :class:`_MixinModality`; they move to classes of their
-own group by group, registered here by name.
+analysis window, bounded in cost. The built-in modalities are classes in
+:mod:`mne_rt.modalities`, registered here by name. A ``_<name>`` method on the
+stream still runs through :class:`_MixinModality`, deprecated until 1.6.
 """
 
 from __future__ import annotations
@@ -14,6 +13,7 @@ import inspect
 import time
 from dataclasses import dataclass
 from typing import Any, Optional
+from warnings import warn
 
 from mne_rt._logging import logger, verbose
 
@@ -28,7 +28,11 @@ _NEEDS = {
 class SessionContext:
     """What a modality is prepared with, before the session.
 
-    :meth:`Modality.prepare` receives one; it is not made by hand.
+    The session makes one for each of its modalities, once, after checking the
+    modality's :attr:`Modality.needs` and before calling
+    :meth:`Modality.prepare` with it; each block of
+    :meth:`~mne_rt.RTStream.run_blocks` makes its own. Its attributes cannot be
+    set, and it is not made by hand.
 
     .. versionadded:: 1.4.0
 
@@ -36,26 +40,60 @@ class SessionContext:
     ----------
     name : str
         The modality's name in this session, its instance label included
-        (``"sensor_power@alpha"``).
+        (``"sensor_power@alpha"``). Two instances of one modality in a session
+        each get their own context, told apart by it; it is also the name the
+        values are plotted, sent and saved under.
     base : str
-        The name without the label (``"sensor_power"``).
+        The name without the label (``"sensor_power"``): the registered modality
+        it runs.
     params : dict
-        Its parameters, defaults merged with the session's ``modality_params``;
-        for an instance given to ``record_main``, its constructor's parameters
-        as the instance holds them, in attributes of the same names.
+        The parameters this run uses. For a name, the class's defaults updated
+        with the session's ``modality_params`` for it; for an instance given to
+        ``record_main``, its constructor's parameters as the instance holds them,
+        in attributes of the same names. It is the session's own record, which
+        its report and viewers read: read it, and keep any value worked out
+        from it on the modality instead of in it.
     sfreq : float
         The sampling rate of the windows, in Hz.
     info : mne.Info
-        The windows' channels, in the order of their rows: the recording's
-        info without its bad channels, cut to ``picks``.
+        The windows' channels, in the order of their rows: the recording's info
+        without its bad channels, cut to ``picks``. Its channel names, types and
+        (with a montage) positions are those of the rows a window holds, so
+        index rows by ``info["ch_names"].index(name)`` and refuse, here, a
+        channel the modality needs that is not there. Read the baseline's
+        matching rows as ``stream.raw_baseline.get_data(picks=info["ch_names"])``.
     n_times : int
-        Samples per analysis window.
+        Samples per analysis window, ``ceil(winsize * sfreq)``; every window has
+        this many columns. Refuse a filter, spectrum or band too long for it in
+        :meth:`Modality.prepare`, before the session, rather than compute it on
+        too few samples.
     picks : list | None
-        The channels analysed, as ``record_main``'s ``picks``.
+        The channels analysed, as ``record_main``'s ``picks``; ``None`` is every
+        good channel. ``info`` is already cut to them.
     stream : RTStream
-        The session itself, for what the context does not carry yet (its
-        baseline as ``stream.raw_baseline``, its source model). Read it in
-        :meth:`Modality.prepare` only: windows are computed on worker threads.
+        The session itself, for what the context does not carry: its baseline,
+        ``stream.raw_baseline`` (:class:`mne.io.Raw`, every good channel, there
+        when ``needs`` has ``"baseline"``), its ``data_type`` (``"eeg"`` or
+        ``"meg"``) and its head model. Read it in :meth:`Modality.prepare`
+        only: windows are computed on worker threads while the stream records.
+
+    See Also
+    --------
+    Modality.prepare
+
+    Examples
+    --------
+    A modality fitted on the baseline, on its own channels::
+
+        needs = ("baseline",)  # else raw_baseline may be None
+
+        def prepare(self, ctx):
+            names = ctx.info["ch_names"]
+            if "Cz" not in names:
+                raise ValueError(f"{ctx.name} needs Cz, which is bad or not picked.")
+            self._row = names.index("Cz")
+            baseline = ctx.stream.raw_baseline.get_data(picks=["Cz"])[0]
+            self._mean, self._std = baseline.mean(), baseline.std()
     """
 
     name: str
@@ -189,7 +227,9 @@ class Modality:
         Returns
         -------
         value : float
-            :meth:`__call__`'s value, or ``nan`` where it raised (logged).
+            :meth:`__call__`'s value, or ``nan`` where it raised (logged). The
+            error of a built-in modality, or of a subclass of one, is raised
+            instead, and ends the session.
         seconds : float
             The time it took, saved as the modality's delay.
         """
@@ -235,10 +275,11 @@ class Modality:
 
 
 class _MixinModality(Modality):
-    """A built-in modality still written as ``_<name>`` and ``_<name>_prep`` methods.
+    """A modality written as ``_<name>`` and ``_<name>_prep`` methods of the stream.
 
-    Looked up on the stream when the session starts, as before, so a method set on
-    the instance (a test's stand-in, a subclass's own modality) is the one run.
+    Deprecated, removed in 1.6: a method set on the instance in a built-in's place,
+    or a subclass's own modality, still runs, as it did before the modalities were
+    classes.
     """
 
     # A stand-in for a built-in is shown, and refused, as the built-in would be with
@@ -296,7 +337,6 @@ class _MixinModality(Modality):
 
 def _check_name(name, what: str) -> str:
     """``name``'s base, refused when no feature may take it."""
-    from mne_rt._defaults import MODALITY_DEFAULTS
     from mne_rt._naming import RESERVED_COLUMNS, RESERVED_PREFIXES, parse_modality
 
     if not isinstance(name, str) or not name:
@@ -309,12 +349,10 @@ def _check_name(name, what: str) -> str:
             f"{what} is named {name!r}, a name the saved files use for "
             "'snr_db', 'reward_*', 'rewarded_*' or 'threshold_*': give it another."
         )
-    if base in MODALITY_DEFAULTS:
-        raise ValueError(f"{what} is named {name!r}, a modality's name already: give it its own.")
     return base
 
 
-# Modalities written as classes, by name. Built-ins join as they move out of the mixin.
+# The modalities, by name: the built-ins, and those registered with register_modality.
 _REGISTRY: dict[str, type] = {}
 
 
@@ -406,11 +444,7 @@ def registered_defaults() -> dict:
 
 def modality_defaults() -> dict:
     """Every modality's parameters and defaults, by name."""
-    from copy import deepcopy
-
-    from mne_rt._defaults import MODALITY_DEFAULTS
-
-    return {**deepcopy(MODALITY_DEFAULTS), **registered_defaults()}
+    return registered_defaults()
 
 
 def _defined_outside(stream, attr: str) -> bool:
@@ -422,15 +456,40 @@ def _defined_outside(stream, attr: str) -> bool:
     return False
 
 
+def _outside_stacklevel() -> int:
+    """The stacklevel of the first caller outside MNE-RT, for warn() from its caller."""
+    import os
+    import sys
+
+    root = os.path.dirname(os.path.abspath(__file__)) + os.sep
+    tests = os.sep + "tests" + os.sep
+    frame, level = sys._getframe(1), 1
+    while frame is not None:
+        path = os.path.abspath(frame.f_code.co_filename)
+        if not path.startswith(root) or tests in path[len(root) - 1 :]:
+            return level
+        frame, level = frame.f_back, level + 1
+    return level
+
+
 def make_modality(stream, base: str, params: dict) -> Modality:
-    """The modality ``base`` names: a registered class, else the mixin's methods.
+    """The modality ``base`` names: a registered class, else the stream's methods.
 
     A ``_<base>`` method set on the stream instance still runs in its place, as it
-    did in place of the mixin's method.
+    did in place of the mixin's method; both are deprecated.
     """
     cls = _REGISTRY.get(base)
     if cls is None or f"_{base}" in vars(stream):
-        return _MixinModality(stream, base)
+        modality = _MixinModality(stream, base)  # refused if there is no such method
+        warn(
+            f"Modality {base!r} runs the stream's `_{base}` method. Modalities written "
+            "as methods of the stream are deprecated and will be removed in 1.6: "
+            "subclass mne_rt.Modality (or the built-in it replaces) and give an "
+            "instance to modality=, or register it with mne_rt.register_modality.",
+            FutureWarning,
+            stacklevel=_outside_stacklevel(),
+        )
+        return modality
     for attr in (f"_{base}", f"_{base}_prep"):
         if _defined_outside(stream, attr):
             # The class runs neither, and its kwargs no longer exist: refused, not ignored.

@@ -17,8 +17,8 @@ Typical workflow
 Classes
 -------
 RTStream
-    Main session controller — inherits all feature-extraction methods from
-    :class:`~mne_rt.modalities.ModalityMixin`.
+    Main session controller; its modalities are the classes in
+    :mod:`mne_rt.modalities`.
 """
 
 from __future__ import annotations
@@ -1259,8 +1259,8 @@ class RTStream(ModalityMixin, _SaveMixin, _ReportMixin):
 
     Orchestrates LSL streaming, optional artifact rejection, parallel
     feature extraction, and real-time visualisation for a complete
-    neurofeedback session.  Inherits all feature-extraction methods from
-    :class:`~mne_rt.modalities.ModalityMixin`.
+    neurofeedback session.  Its modalities are the classes in
+    :mod:`mne_rt.modalities`, by name, or :class:`~mne_rt.Modality` instances.
 
     Parameters
     ----------
@@ -1355,7 +1355,7 @@ class RTStream(ModalityMixin, _SaveMixin, _ReportMixin):
 
     See Also
     --------
-    mne_rt.modalities.ModalityMixin : All supported NF feature methods.
+    mne_rt.Modality : A neurofeedback modality, as the session runs it.
     mne_rt.viz.NFPlot : Scrolling real-time NF signal display.
     mne_rt.viz.RawPlot : Scrolling raw M/EEG channel viewer (bad-channel / bad-segment marking).
     mne_rt.viz.EpochPlot : Scrolling raw viewer with trigger/epoch overlays.
@@ -2842,9 +2842,10 @@ class RTStream(ModalityMixin, _SaveMixin, _ReportMixin):
         duration : float
             Total recording length in seconds.
         modality : str | Modality | list of str or Modality, default "sensor_power"
-            NF feature(s) to extract, by name (each one's defaults are on the
-            :ref:`modalities` page).  Multiple modalities are extracted in
-            parallel.  Available modalities:
+            NF feature(s) to extract, by name (each one's parameters, defaults
+            and formula are on its class's page, listed under
+            :ref:`modalities <modalities>`). Multiple modalities are extracted
+            in parallel.  Available modalities:
             ``"sensor_power"``, ``"band_ratio"``, ``"erd_ers"``,
             ``"laterality"``, ``"laterality_erd_ers"``, ``"hjorth"``,
             ``"spectral_centroid"``, ``"argmax_freq"``,
@@ -2864,8 +2865,9 @@ class RTStream(ModalityMixin, _SaveMixin, _ReportMixin):
             feature names, OSC addresses, LSL channels and saved columns.
 
             A :class:`~mne_rt.Modality` instance runs your own feature, under
-            its ``name`` (see :ref:`custom-modalities`); it takes its parameters
-            in its constructor, not from ``modality_params``. A subclass
+            its ``name`` (see :ref:`your own modality <custom-modalities>`); it
+            takes its parameters in its constructor, not from
+            ``modality_params``. A subclass
             registered with :func:`~mne_rt.register_modality` can also be
             given by name.
         picks : str | list of str | None, default None
