@@ -62,8 +62,16 @@ from scipy.signal import sosfilt, sosfilt_zi
 from mne_rt import _record_options
 from mne_rt._acquisition import _AcquisitionLoop
 from mne_rt._logging import logger, set_log_level, verbose
+from mne_rt._modality import _REGISTRY, Modality, _check_instances, _params_of, prepared
 from mne_rt._montage import builtin_montage
-from mne_rt._naming import MODALITY_SEP, osc_address_name, parse_modality, split_modality
+from mne_rt._naming import (
+    MODALITY_SEP,
+    RESERVED_COLUMNS,
+    RESERVED_PREFIXES,
+    osc_address_name,
+    parse_modality,
+    split_modality,
+)
 from mne_rt._report import _ReportMixin
 from mne_rt._saving import _BASELINE_ID, _SaveMixin
 from mne_rt._session import _Session
@@ -117,16 +125,6 @@ from mne_rt.viz._pacing import LoadShedder
 
 _PKG_DIR = Path(__file__).resolve().parent
 _REPO_ROOT = _PKG_DIR.parent.parent  # src/mne_rt → src → repo root
-# The modalities whose value comes from connection pairs (show_connectivity).
-_CONNECTIVITY_MODALITIES = frozenset(
-    {
-        "sensor_connectivity",
-        "source_connectivity",
-        "connectivity_ratio",
-        "sensor_graph",
-        "source_graph",
-    }
-)
 
 
 # How long record_main waits, past the end of a run, for the acquisition thread
@@ -1478,8 +1476,6 @@ class RTStream(ModalityMixin, _SaveMixin, _ReportMixin):
     _VALID_ARTIFACT_METHODS = {False, "orica", "lms", "gedai", "asr", "maxwell"}
     _VALID_DATA_TYPES = {"eeg", "meg"}
 
-    _SENSOR_POWER_SCALE: dict[str, float] = {"eeg": 1e-12, "meg": 1e-24}
-
     def __init__(
         self,
         subject_id: str,
@@ -2803,7 +2799,7 @@ class RTStream(ModalityMixin, _SaveMixin, _ReportMixin):
     def record_main(
         self,
         duration: float,
-        modality: Union[str, list[str]] = "sensor_power",
+        modality: Union[str, Modality, list[Union[str, Modality]]] = "sensor_power",
         picks: Optional[Union[str, list[str]]] = None,
         winsize: float = 1.0,
         *,
@@ -2845,7 +2841,7 @@ class RTStream(ModalityMixin, _SaveMixin, _ReportMixin):
         ----------
         duration : float
             Total recording length in seconds.
-        modality : str | list of str, default "sensor_power"
+        modality : str | Modality | list of str or Modality, default "sensor_power"
             NF feature(s) to extract, by name (each one's defaults are on the
             :ref:`modalities` page).  Multiple modalities are extracted in
             parallel.  Available modalities:
@@ -2866,6 +2862,12 @@ class RTStream(ModalityMixin, _SaveMixin, _ReportMixin):
             ``modality_params``).  The label distinguishes the instances
             everywhere they appear: plot traces, protocol keys, combiner
             feature names, OSC addresses, LSL channels and saved columns.
+
+            A :class:`~mne_rt.Modality` instance runs your own feature, under
+            its ``name`` (see :ref:`custom-modalities`); it takes its parameters
+            in its constructor, not from ``modality_params``. A subclass
+            registered with :func:`~mne_rt.register_modality` can also be
+            given by name.
         picks : str | list of str | None, default None
             Channel selection passed to the LSL stream.  ``None`` uses all
             available channels.  Must be ``None`` for source-space modalities.
@@ -3338,7 +3340,11 @@ class RTStream(ModalityMixin, _SaveMixin, _ReportMixin):
 
         # A name may carry an instance label ("source_connectivity@theta"): the base
         # picks the config and method, the full name keys the instance's state.
-        specs = [parse_modality(m) for m in ([modality] if isinstance(modality, str) else modality)]
+        given = [modality] if isinstance(modality, (str, Modality)) else list(modality)
+        _check_instances(given, modality_params)
+        # Instances run as given, under their own names; the names select the rest.
+        instances = {m.name: m for m in given if isinstance(m, Modality)}
+        specs = [parse_modality(m.name if isinstance(m, Modality) else m) for m in given]
         mods = [s.name for s in specs]
         _dupes = sorted({m for m in mods if mods.count(m) > 1})
         if _dupes:
@@ -3455,32 +3461,24 @@ class RTStream(ModalityMixin, _SaveMixin, _ReportMixin):
 
         self.executor = ThreadPoolExecutor(max_workers=len(mods))
         self.mod_params_dict = {
-            s.name: _get_params(self.config_file, s.base, self.modality_params, instance=s.name)
+            # An instance's own, for the band its SNR and viewers show.
+            s.name: _params_of(instances[s.name])
+            if s.name in instances
+            else _get_params(self.config_file, s.base, self.modality_params, instance=s.name)
             for s in specs
         }
-        precomps: list[dict] = []
-        nf_fns: list = []
-        for s in specs:
-            self.params = self.mod_params_dict[s.name]
-            fn = getattr(self, f"_{s.base}", None)
-            if not callable(fn):
-                raise NotImplementedError(f"Modality '{s.base}' is not implemented.")
-            # Test the base, not the full name: "sensor_power@source" is a sensor
-            # modality whose label happens to read "source".
-            if "source" in s.base and picks is not None:
-                raise ValueError("'picks' must be None for source-space modalities.")
-            prep = getattr(self, f"_{s.base}_prep", None)
-            precomps.append(prep() if callable(prep) else {})
-            nf_fns.append(fn)
+        # Each checked for what it needs and prepared, once, before the session.
+        modalities = prepared(self, specs, self.mod_params_dict, picks=picks, instances=instances)
+        for s, modality in zip(specs, modalities):
+            # What prepare() worked out (pairs derived from the ROIs), for the report.
+            resolved = getattr(modality, "_resolved_params", None)
+            if callable(resolved):
+                self.mod_params_dict[s.name].update(resolved())
         # Not the last instance's params, for anything that reads it at window time.
         self.params = None
         # Reported as their shift since the latest marker: the reference is the first
         # value after it, so each trial starts from 0.
-        _trial_mods = {
-            s.name
-            for s in specs
-            if s.base == "scp" and self.mod_params_dict[s.name].get("baseline") == "trial"
-        }
+        _trial_mods = {s.name for s, m in zip(specs, modalities) if m._nf_per_trial}
         if _trial_mods and getattr(self, "marker_stream", None) is None:
             self.executor.shutdown(wait=False)
             raise RuntimeError(
@@ -3495,37 +3493,8 @@ class RTStream(ModalityMixin, _SaveMixin, _ReportMixin):
 
         # Visualization setup (main thread)
 
-        scales_dict = {
-            "sensor_power": self._SENSOR_POWER_SCALE[self.data_type],
-            "band_ratio": 4.0,
-            "source_power": 3e-2,
-            "sensor_connectivity": 1.0,
-            "source_connectivity": 1.0,
-            "connectivity_ratio": 4.0,
-            "sensor_graph": 1.0,  # edge weights, normalised to [0, 1]
-            "source_graph": 1.0,  # edge weights, scaled to [0, 1]
-            "entropy": 3.0,
-            "argmax_freq": 8.0,
-            "peak_alpha_freq": 13.0,
-            "individual_peak_power": self._SENSOR_POWER_SCALE[self.data_type],
-            "cfc_sensor": 1.0,
-            "erd_ers": 50.0,
-            "laterality": 2.0,
-            "hjorth": 2.0,  # complexity, 1 for a sine
-            "spectral_centroid": 5.0,
-            "scp": 50e-6,
-            "decode": 1.0,
-            "instantaneous_phase": 3.2,  # radians, |phase| <= pi
-            "microstates": 1.0,  # timecov / gev / mean_corr lie in [0, 1]
-            "laterality_erd_ers": 50.0,
-        }
-        # NFPlot looks up every displayed name in scales_dict: an instance takes its
-        # base's scale unless given its own.
-        for s in specs:
-            if s.base == "hjorth" and self.mod_params_dict[s.name].get("measure") == "mobility":
-                scales_dict.setdefault(s.name, 13.0)  # Hz
-            if s.name not in scales_dict and s.base in scales_dict:
-                scales_dict[s.name] = scales_dict[s.base]
+        # Each its own: an instance's parameters may set it (hjorth's mobility, in Hz).
+        scales_dict = {s.name: float(m._nf_scale) for s, m in zip(specs, modalities)}
         if zscore_normalize:
             # Normalised traces are unitless: scale 1, not a 1e-12 band-power scale.
             # During warmup the raw value passes through and sits near 0.
@@ -3540,10 +3509,8 @@ class RTStream(ModalityMixin, _SaveMixin, _ReportMixin):
                 )
             # The combined trace shares namespaces with the modalities, the
             # per-modality scales and labels, and the columns save() writes.
-            _reserved = set(mods) | {"snr_db"} | set(scales_dict)
-            if combined_name in _reserved or combined_name.startswith(
-                ("reward_", "rewarded_", "threshold_")
-            ):
+            _reserved = set(mods) | RESERVED_COLUMNS | set(_REGISTRY)
+            if combined_name in _reserved or combined_name.startswith(RESERVED_PREFIXES):
                 raise ValueError(
                     f"`combined_name` {combined_name!r} is already in use — it collides with "
                     "an active modality, a built-in modality name (whose display scale and "
@@ -3684,7 +3651,7 @@ class RTStream(ModalityMixin, _SaveMixin, _ReportMixin):
             self._ensure_head_model("The brain-activation display", need_inverse=True)
             brain_kernel = self._brain_kernel()
 
-        _conn_mods = [s.name for s in specs if s.base in _CONNECTIVITY_MODALITIES]
+        _conn_mods = [s.name for s, m in zip(specs, modalities) if m._nf_edge_values]
         if show_connectivity and not _conn_mods:
             logger.warning(
                 'The "connectivity" viewer: none of %s computes connectivity; no window.',
@@ -4167,10 +4134,9 @@ class RTStream(ModalityMixin, _SaveMixin, _ReportMixin):
             lsl_senders=lsl_senders,
             mods=mods,
             monitors=monitors,
-            nf_fns=nf_fns,
+            modalities=modalities,
             nf_queue=nf_queue,
             osc_senders=osc_senders,
-            precomps=precomps,
             psd_queue=psd_queue,
             raw_queue=raw_queue,
             signal_smoothing=signal_smoothing,
@@ -4382,7 +4348,7 @@ class RTStream(ModalityMixin, _SaveMixin, _ReportMixin):
         abandoned = acq_thread.is_alive()
         if not abandoned:  # else the thread may still be using the features
             self._baseline_ref, self._baseline_ref_note = self._baseline_reference(
-                mods, nf_fns, precomps, signal_smoothing, normalized=zscore_normalize
+                mods, modalities, signal_smoothing, normalized=zscore_normalize
             )
             if self._baseline_ref:
                 # Shifts from each trial's start, which an absolute level does not describe.
@@ -4652,7 +4618,7 @@ class RTStream(ModalityMixin, _SaveMixin, _ReportMixin):
     def replay(
         self,
         fname: str,
-        modality: Union[str, list[str]] = "sensor_power",
+        modality: Union[str, Modality, list[Union[str, Modality]]] = "sensor_power",
         duration: Optional[float] = None,
         winsize: float = 1.0,
         verbose: Union[bool, str, None] = None,
@@ -4677,8 +4643,8 @@ class RTStream(ModalityMixin, _SaveMixin, _ReportMixin):
         fname : str
             Path to any MNE-readable recording
             (``.fif``, ``.vhdr``, ``.edf``, ``.bdf``, ``.set``, …).
-        modality : str | list of str, default "sensor_power"
-            NF modality(ies) to extract.
+        modality : str | Modality | list of str or Modality, default "sensor_power"
+            NF modality(ies) to extract, as :meth:`record_main` takes them.
         duration : float | None, default None
             Duration of replay in seconds.  ``None`` infers the full recording
             length from the file.
@@ -5135,7 +5101,7 @@ class RTStream(ModalityMixin, _SaveMixin, _ReportMixin):
             return []
         return [float(f) for f in np.atleast_1d(self.notch_freq)]
 
-    def _baseline_reference(self, mods, fns, precomps, smoothing, *, normalized):
+    def _baseline_reference(self, mods, modalities, smoothing, *, normalized):
         """Each feature over the baseline's windows, computed as the session
         computes it, smoothing included: the reference a run is compared with.
         Called after the session, so its feature calls change nothing it used.
@@ -5163,14 +5129,14 @@ class RTStream(ModalityMixin, _SaveMixin, _ReportMixin):
             return None, "the baseline is shorter than one window"
         ref: dict = {}
         budget = _BASELINE_REF_SECONDS / max(1, len(mods))
-        for m, fn, pre in zip(mods, fns, precomps):
+        for m, modality in zip(mods, modalities):
             deadline = time.perf_counter() + budget
-            # A feature's state cells (lists) are copied: the session starts from its own.
-            pre = {k: list(v) if isinstance(v, list) else v for k, v in pre.items()}
+            # Its own copy of the feature's state: the session's stays as it ended.
+            modality = modality.fork()
             values, ema = [], None
             try:
                 for s in starts:
-                    v = float(fn(data[:, s : s + n], **pre)[0])
+                    v = float(modality.timed(data[:, s : s + n])[0])
                     ema = (
                         v
                         if ema is None or not np.isfinite(ema)

@@ -40,7 +40,6 @@ from mne.viz import create_3d_figure, get_brain_class, set_3d_backend
 from mne_icalabel import label_components
 from nibabel.freesurfer import read_morph_data
 
-from mne_rt._defaults import MODALITY_DEFAULTS
 from mne_rt._logging import logger
 from mne_rt._naming import split_modality
 
@@ -201,7 +200,9 @@ def get_params(config_file, modality, modality_params, instance=None):
 
 def _get_params(config_file, modality, modality_params, instance=None):
     """:func:`get_params` without the deprecation warning, for record_main."""
-    config = deepcopy(MODALITY_DEFAULTS)
+    from mne_rt._modality import modality_defaults
+
+    config = modality_defaults()
     if config_file is not None:
         import yaml
 
@@ -213,6 +214,18 @@ def _get_params(config_file, modality, modality_params, instance=None):
                 f"{config_file} has no `NF_modality` section of modality entries; "
                 "pass the parameters to change as `modality_params` instead."
             )
+        # What an entry leaves out was unset, and derived from what it gives: its
+        # ROIs from the deprecated label keys, its pairs from its ROIs. Never the
+        # defaults, which would run on regions nobody chose.
+        unset = {
+            "source_power": ("rois",),
+            "source_connectivity": ("rois", "pairs"),
+            "source_graph": ("rois", "pair"),
+        }
+        for name, entry in entries.items():
+            if isinstance(entry, dict):
+                for key in unset.get(name, ()):
+                    entry.setdefault(key, None)
         config.update(entries)
 
     known = set(config)
@@ -258,6 +271,23 @@ def _get_params(config_file, modality, modality_params, instance=None):
                 _merge(params, modality_params.get(instance) or {}, instance)
         else:
             _merge(params, modality_params, instance)
+    legacy = [k for k in ("brain_label", "brain_label_1", "brain_label_2") if k in params]
+    if legacy and params.get("rois"):
+        # An old config file's labels, which rois have always replaced.
+        warn(
+            f"{instance}: {legacy} are deprecated and ignored, as 'rois' is set.",
+            DeprecationWarning,
+            stacklevel=3,
+        )
+        params = {k: v for k, v in params.items() if k not in legacy}
+    if base == "source_graph" and "pairs" in params and params.get("pair"):
+        # An old config file's pairs, which pair has always replaced.
+        warn(
+            f"{instance}: 'pairs' is deprecated and ignored, as 'pair' is set.",
+            DeprecationWarning,
+            stacklevel=3,
+        )
+        params = {k: v for k, v in params.items() if k != "pairs"}
     return params
 
 

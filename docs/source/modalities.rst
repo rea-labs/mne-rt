@@ -9,6 +9,8 @@ its parameters, with their defaults. The :ref:`real-time features tutorials
 config key, with ``modality=`` in :meth:`~mne_rt.RTStream.record_main` or
 ``--modality`` in the :doc:`command line <cli>`, and change a default with
 ``modality_params``, e.g. ``modality_params={"sensor_power": {"frange": [4, 8]}}``.
+To run a feature that is not among them, write your own (see
+:ref:`custom-modalities`).
 
 .. contents::
    :local:
@@ -20,6 +22,8 @@ config key, with ``modality=`` in :meth:`~mne_rt.RTStream.record_main` or
 
 Sensor Power
 ~~~~~~~~~~~~
+
+**Class:** :class:`~mne_rt.modalities.SensorPower`
 
 **Config key:** ``sensor_power``
 
@@ -44,6 +48,8 @@ where :math:`\mathcal{F}` is the set of discrete frequency bins in the band.
 Band Ratio
 ~~~~~~~~~~
 
+**Class:** :class:`~mne_rt.modalities.BandRatio`
+
 **Config key:** ``band_ratio``
 
 Ratio of mean band power in two frequency bands.
@@ -64,6 +70,8 @@ engagement.
 
 ERD / ERS
 ~~~~~~~~~
+
+**Class:** :class:`~mne_rt.modalities.ErdErs`
 
 **Config key:** ``erd_ers``
 
@@ -87,6 +95,8 @@ indicate synchronisation (power increase).
 Laterality
 ~~~~~~~~~~
 
+**Class:** :class:`~mne_rt.modalities.Laterality`
+
 **Config key:** ``laterality``
 
 Inter-hemispheric log power asymmetry between right and left electrode sets.
@@ -108,6 +118,8 @@ The logarithmic transformation renders the index symmetric around zero.
 Laterality ERD/ERS
 ~~~~~~~~~~~~~~~~~~
 
+**Class:** :class:`~mne_rt.modalities.LateralityErdErs`
+
 **Config key:** ``laterality_erd_ers``
 
 ERD/ERS-based laterality index — the difference of the ERD/ERS values
@@ -128,6 +140,8 @@ neurofeedback and BCI applications.
 
 Instantaneous Phase
 ~~~~~~~~~~~~~~~~~~~
+
+**Class:** :class:`~mne_rt.modalities.InstantaneousPhase`
 
 **Config key:** ``instantaneous_phase``
 
@@ -164,6 +178,8 @@ when amplitude is high).
 
 EEG Microstates
 ~~~~~~~~~~~~~~~
+
+**Class:** :class:`~mne_rt.modalities.Microstates`
 
 **Config key:** ``microstates``
 
@@ -232,6 +248,8 @@ the moment the target state dominates. It is therefore off by default:
 Slow Cortical Potentials
 ~~~~~~~~~~~~~~~~~~~~~~~~
 
+**Class:** :class:`~mne_rt.modalities.Scp`
+
 **Config key:** ``scp``
 
 Slow cortical potentials (SCP) are ultra-low-frequency shifts in cortical
@@ -282,6 +300,8 @@ negativity and positivity trials reward opposite directions:
 Peak Alpha Frequency
 ~~~~~~~~~~~~~~~~~~~~
 
+**Class:** :class:`~mne_rt.modalities.PeakAlphaFreq`
+
 **Config key:** ``peak_alpha_freq``
 
 Real-time tracker of the individual peak alpha frequency (PAF), smoothed
@@ -319,6 +339,8 @@ the tracker persists correctly over the full session.
 
 Hjorth Parameters
 ~~~~~~~~~~~~~~~~~
+
+**Class:** :class:`~mne_rt.modalities.Hjorth`
 
 **Config key:** ``hjorth``
 
@@ -358,6 +380,8 @@ is ``"complexity"`` (default) or ``"mobility"``, given in Hz
 Spectral Centroid
 ~~~~~~~~~~~~~~~~~
 
+**Class:** :class:`~mne_rt.modalities.SpectralCentroid`
+
 **Config key:** ``spectral_centroid``
 
 The spectral centroid estimates the *centre of mass* of the power spectrum
@@ -392,6 +416,8 @@ activity consolidates near the lower edge.
 
 Entropy
 ~~~~~~~
+
+**Class:** :class:`~mne_rt.modalities.Entropy`
 
 **Config key:** ``entropy``
 
@@ -446,6 +472,8 @@ signal, as for a rhythm.
 Argmax Frequency
 ~~~~~~~~~~~~~~~~
 
+**Class:** :class:`~mne_rt.modalities.ArgmaxFreq`
+
 **Config key:** ``argmax_freq``
 
 The frequency of the spectral peak within the target band, above the 1/f
@@ -478,6 +506,8 @@ individual alpha frequency (IAF) during rest or task conditions.
 Individual Peak Power
 ~~~~~~~~~~~~~~~~~~~~~
 
+**Class:** :class:`~mne_rt.modalities.IndividualPeakPower`
+
 **Config key:** ``individual_peak_power``
 
 Power around the participant's own spectral peak. Once, on the baseline, the
@@ -502,6 +532,8 @@ the band power, as in :ref:`modality-sensor_power`, over
 
 Cross-Frequency Coupling (Sensor)
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+**Class:** :class:`~mne_rt.modalities.CfcSensor`
 
 **Config key:** ``cfc_sensor``
 
@@ -534,6 +566,8 @@ which frequency combinations exhibit significant coupling.
 Sensor Connectivity
 ~~~~~~~~~~~~~~~~~~~
 
+**Class:** :class:`~mne_rt.modalities.SensorConnectivity`
+
 **Config key:** ``sensor_connectivity``
 
 Pairwise functional connectivity between sensor channels.
@@ -549,6 +583,8 @@ or the mean connectivity across a set of channel pairs.
 
 Connectivity Ratio
 ~~~~~~~~~~~~~~~~~~
+
+**Class:** :class:`~mne_rt.modalities.ConnectivityRatio`
 
 **Config key:** ``connectivity_ratio``
 
@@ -569,6 +605,8 @@ coherence).  A common use is laterality of interhemispheric connectivity
 
 Sensor Graph
 ~~~~~~~~~~~~
+
+**Class:** :class:`~mne_rt.modalities.SensorGraph`
 
 **Config key:** ``sensor_graph``
 
@@ -614,6 +652,8 @@ same graph to within solver tolerance.
 Source Power
 ~~~~~~~~~~~~
 
+**Class:** :class:`~mne_rt.modalities.SourcePower`
+
 **Config key:** ``source_power``
 
 Band power in source space, requiring a pre-computed inverse operator
@@ -641,6 +681,8 @@ first; :ref:`tut-source-space` shows a session.
 
 Source Connectivity
 ~~~~~~~~~~~~~~~~~~~
+
+**Class:** :class:`~mne_rt.modalities.SourceConnectivity`
 
 **Config key:** ``source_connectivity``
 
@@ -690,6 +732,8 @@ leads) instead of the magnitude.
 Source Graph
 ~~~~~~~~~~~~
 
+**Class:** :class:`~mne_rt.modalities.SourceGraph`
+
 **Config key:** ``source_graph``
 
 Graph-Laplacian learning applied to source-space signals.
@@ -713,6 +757,8 @@ because volume conduction is partially mitigated by the inverse solution.
 Decode
 ~~~~~~
 
+**Class:** :class:`~mne_rt.modalities.Decode`
+
 **Config key:** ``decode``
 
 Probability of ``decoder.classes_[class_index]`` from a fitted
@@ -721,6 +767,23 @@ Probability of ``decoder.classes_[class_index]`` from a fitted
 one is not a pure function of a scalar config value — it queries a stateful,
 externally-fitted CSP/Scaler + classifier pipeline. See :doc:`decoding` for
 the full guide (fitting offline, attaching, validation, and caveats).
+
+----
+
+.. _custom-modalities:
+
+Your own modality
+~~~~~~~~~~~~~~~~~
+
+A feature that is not among these is a :class:`~mne_rt.Modality` subclass: a
+``name``, its parameters in ``__init__`` (each with a default), a
+:meth:`~mne_rt.Modality.prepare` run once before the session, and a call that
+turns one window, ``(n_channels, n_times)``, into one value. Give an instance
+to ``modality=``, alone or beside built-in names; its values are smoothed,
+z-scored, judged, sent, shown and saved under its name. Register the class with
+:func:`~mne_rt.register_modality` to select it by name, with
+``modality_params`` and instance labels, as above. The
+:ref:`sphx_glr_auto_examples_features_ex_custom_modality.py` example writes one.
 
 ----
 

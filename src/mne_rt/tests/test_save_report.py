@@ -583,7 +583,7 @@ def test_the_saved_raw_is_the_recording_once_not_the_overlapping_windows(tmp_pat
     assert meta["raw_t1_lsl"] == pytest.approx(last_end, abs=1.5 / 256.0)
 
 
-def test_samples_the_session_did_not_read_are_marked_in_the_saved_raw(tmp_path):
+def test_samples_the_session_did_not_read_are_marked_in_the_saved_raw(tmp_path, monkeypatch):
 
     import mne
 
@@ -591,9 +591,11 @@ def test_samples_the_session_did_not_read_are_marked_in_the_saved_raw(tmp_path):
     ramp = np.arange(int(60 * 256.0), dtype=float)
     nf = _make_rt_stream(tmp_path, montage="easycap-M1")
     nf.connect_to_array(np.tile(ramp * 1e-9, (4, 1)), info, n_repeat=np.inf)
-    original, calls = nf._sensor_power, [0]
+    from mne_rt.modalities import SensorPower
 
-    def _slow_once(*a, **k):
+    original, calls = SensorPower.__call__, [0]
+
+    def _slow_once(self, *a, **k):
         calls[0] += 1
         if calls[0] == 3:
             # Held until the stream has run 3 s past it, longer than a window:
@@ -602,9 +604,9 @@ def test_samples_the_session_did_not_read_are_marked_in_the_saved_raw(tmp_path):
             deadline = time.monotonic() + 10.0
             while nf.stream._last_sample_timestamp < t + 3.0 and time.monotonic() < deadline:
                 time.sleep(0.005)
-        return original(*a, **k)
+        return original(self, *a, **k)
 
-    nf._sensor_power = _slow_once
+    monkeypatch.setattr(SensorPower, "__call__", _slow_once)
     try:
         # Long enough that windows follow the gap however late it comes.
         nf.record_main(duration=20.0, winsize=1.0, modality="sensor_power", viewers=[])
@@ -977,10 +979,11 @@ def test_the_baseline_reference_is_computed_after_the_session(tmp_path, fast_clo
     nf = _make_rt_stream(tmp_path, montage="easycap-M1")
     nf.connect_to_array(_make_array_data(info, 30.0), info, n_repeat=np.inf)
     nf.record_baseline(baseline_duration=4.0, winsize=1.0)
-    calls = []
-    real = nf._sensor_power
+    from mne_rt.modalities import SensorPower
+
+    calls, real = [], SensorPower.__call__
     monkeypatch.setattr(
-        nf, "_sensor_power", lambda data, **k: (calls.append(1), real(data, **k))[1]
+        SensorPower, "__call__", lambda self, w: (calls.append(1), real(self, w))[1]
     )
 
     def unreadable():
@@ -995,6 +998,16 @@ def test_the_baseline_reference_is_computed_after_the_session(tmp_path, fast_clo
     meta = json.loads(saved["nf_data"].read_text())["meta"]
     assert meta["baseline_reference"] is None
     assert "Cz is not in the baseline" in meta["baseline_reference_note"]
+
+
+def _as_modality(nf, fn, **kwargs):
+    """``fn`` as the session runs a built-in modality, prepared with ``kwargs``."""
+    from mne_rt._modality import _MixinModality
+
+    nf._feature = fn
+    modality = _MixinModality(nf, "feature")
+    modality._kwargs = kwargs
+    return modality
 
 
 def test_a_slow_feature_gets_a_bounded_reference(tmp_path, monkeypatch):
@@ -1014,7 +1027,7 @@ def test_a_slow_feature_gets_a_bounded_reference(tmp_path, monkeypatch):
         clock[0] += 0.02
         return float(np.var(data)), 0.0
 
-    ref, _ = nf._baseline_reference(["f"], [slow], [{}], 1.0, normalized=False)
+    ref, _ = nf._baseline_reference(["f"], [_as_modality(nf, slow)], 1.0, normalized=False)
     assert ref["f"]["n_windows"] == 3  # past 0.05 s after the third, of the 60 it could use
 
 
@@ -1031,7 +1044,8 @@ def test_the_baseline_reference_leaves_a_features_state_alone(tmp_path):
         _state[0] += 1.0
         return float(np.var(data)), 0.0
 
-    ref, why = nf._baseline_reference(["f"], [feature], [{"_state": cell}], 1.0, normalized=False)
+    modality = _as_modality(nf, feature, _state=cell)
+    ref, why = nf._baseline_reference(["f"], [modality], 1.0, normalized=False)
     assert cell == [10.0]
     # Windows of 1 s every 0.5 s, as the session's.
     data = nf.raw_baseline.get_data()

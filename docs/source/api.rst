@@ -26,6 +26,50 @@ Decoding
 
    mne_rt.RTDecode
 
+Modalities
+----------
+
+Your own neurofeedback feature, run by :meth:`~mne_rt.RTStream.record_main`
+beside the built-in modalities (see :ref:`custom-modalities`).
+
+.. autosummary::
+   :toctree: generated/
+   :nosignatures:
+
+   mne_rt.Modality
+   mne_rt.SessionContext
+   mne_rt.register_modality
+
+The built-in modalities, as classes: give one to ``modality=`` to run it with
+parameters of your own (see :ref:`modalities` for each one's formula).
+
+.. autosummary::
+   :toctree: generated/
+   :nosignatures:
+
+   mne_rt.modalities.SensorPower
+   mne_rt.modalities.BandRatio
+   mne_rt.modalities.ErdErs
+   mne_rt.modalities.Laterality
+   mne_rt.modalities.LateralityErdErs
+   mne_rt.modalities.IndividualPeakPower
+   mne_rt.modalities.Hjorth
+   mne_rt.modalities.SpectralCentroid
+   mne_rt.modalities.ArgmaxFreq
+   mne_rt.modalities.PeakAlphaFreq
+   mne_rt.modalities.Scp
+   mne_rt.modalities.Entropy
+   mne_rt.modalities.InstantaneousPhase
+   mne_rt.modalities.Microstates
+   mne_rt.modalities.SensorConnectivity
+   mne_rt.modalities.ConnectivityRatio
+   mne_rt.modalities.CfcSensor
+   mne_rt.modalities.SensorGraph
+   mne_rt.modalities.SourcePower
+   mne_rt.modalities.SourceConnectivity
+   mne_rt.modalities.SourceGraph
+   mne_rt.modalities.Decode
+
 Source space
 ------------
 
