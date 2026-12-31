@@ -139,12 +139,12 @@ Artifact correction
    :toctree: generated/
    :nosignatures:
 
-   mne_rt.tools.AdaptiveLMSFilter
-   mne_rt.tools.ORICA
-   mne_rt.tools.GEDAIDenoiser
-   mne_rt.tools.AdaptiveMultibandGEDAIDenoiser
-   mne_rt.tools.ASRDenoiser
-   mne_rt.tools.RTMaxwellFilter
+   mne_rt.preprocessing.AdaptiveLMSFilter
+   mne_rt.preprocessing.ORICA
+   mne_rt.preprocessing.GEDAIDenoiser
+   mne_rt.preprocessing.AdaptiveMultibandGEDAIDenoiser
+   mne_rt.preprocessing.ASRDenoiser
+   mne_rt.preprocessing.RTMaxwellFilter
 
 Quality control
 ---------------
@@ -153,8 +153,8 @@ Quality control
    :toctree: generated/
    :nosignatures:
 
-   mne_rt.tools.BadChannelDetector
-   mne_rt.tools.RiemannianPotatoDetector
+   mne_rt.preprocessing.BadChannelDetector
+   mne_rt.preprocessing.RiemannianPotatoDetector
 
 NF Protocols
 ------------
@@ -203,6 +203,16 @@ Feedback output
    mne_rt.LSLSender
    mne_rt.SessionMonitor
 
+Simulation
+----------
+
+.. autosummary::
+   :toctree: generated/
+   :nosignatures:
+
+   mne_rt.simulation.simulate_label_rhythm
+   mne_rt.simulation.simulate_nf_session
+
 Tools & utilities
 -----------------
 
@@ -210,18 +220,16 @@ Tools & utilities
    :toctree: generated/
    :nosignatures:
 
-   mne_rt.tools.simulate_raw
-   mne_rt.tools.simulate_nf_session
    mne_rt.modalities.ModalityMixin
 
-BIDS I/O
+File I/O
 --------
 
 .. autosummary::
    :toctree: generated/
    :nosignatures:
 
-   mne_rt.tools.save_as_bids
+   mne_rt.io.save_as_bids
 
 Logging
 -------

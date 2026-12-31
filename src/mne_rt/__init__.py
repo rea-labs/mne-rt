@@ -30,11 +30,11 @@ Main entry points
     a clickable scalp-topomap in the sidebar for interactive channel selection.
 :class:`~mne_rt.viz.BrainPlot`
     Interactive 3D cortical surface with activity overlay (PyVista).
-:class:`~mne_rt.tools.ORICA`
+:class:`~mne_rt.preprocessing.ORICA`
     Online Recursive ICA for real-time artifact removal.
-:class:`~mne_rt.tools.GEDAIDenoiser`
+:class:`~mne_rt.preprocessing.GEDAIDenoiser`
     GED-based spatial filter for artifact identification and removal.
-:class:`~mne_rt.tools.AdaptiveMultibandGEDAIDenoiser`
+:class:`~mne_rt.preprocessing.AdaptiveMultibandGEDAIDenoiser`
     Real-time adaptive multiband GEDAI — per-band causal filtering and
     GED with a covariance time constant that scales with each band's
     characteristic period, adapted from pyGEDAI's
@@ -56,6 +56,7 @@ try:
 except PackageNotFoundError:
     __version__ = "0.0.0"
 
+from mne_rt import io, simulation
 from mne_rt._logging import logger, set_log_level  # noqa: F401 — public API
 from mne_rt._modality import Modality, SessionContext, register_modality
 from mne_rt.combiners import (  # noqa: F401 — public API
@@ -69,6 +70,12 @@ from mne_rt.decoding import RTDecode
 from mne_rt.lsl_output import LSLSender
 from mne_rt.monitor import SessionMonitor
 from mne_rt.osc import OSCSender
+from mne_rt.preprocessing import ORICA, GEDAIDenoiser
+from mne_rt.preprocessing.adaptive_gedai import AdaptiveMultibandGEDAIDenoiser
+from mne_rt.preprocessing.asr import ASRDenoiser
+from mne_rt.preprocessing.bad_channel_detector import BadChannelDetector
+from mne_rt.preprocessing.lms import AdaptiveLMSFilter
+from mne_rt.preprocessing.maxwell import RTMaxwellFilter
 from mne_rt.protocols import (
     LinearTrendProtocol,
     PercentileProtocol,
@@ -84,12 +91,6 @@ from mne_rt.source import (  # noqa: F401 — public API
     list_rois,
     resolve_rois,
 )
-from mne_rt.tools import ORICA, GEDAIDenoiser
-from mne_rt.tools.adaptive_gedai import AdaptiveMultibandGEDAIDenoiser
-from mne_rt.tools.asr import ASRDenoiser
-from mne_rt.tools.bad_channel_detector import BadChannelDetector
-from mne_rt.tools.lms import AdaptiveLMSFilter
-from mne_rt.tools.maxwell import RTMaxwellFilter
 
 # The viewers, from mne_rt.viz when first used: they need Qt, and importing
 # mne_rt must not (a session without windows, the report, the CLI's help).
@@ -111,6 +112,12 @@ def __getattr__(name: str):
         from mne_rt import viz
 
         return getattr(viz, name)
+    if name == "tools":
+        # Deprecated until 1.6, and nothing here imports it any more: loaded
+        # when used, as ``mne_rt.tools.X`` still worked after ``import mne_rt``.
+        import importlib
+
+        return importlib.import_module("mne_rt.tools")
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 

@@ -137,7 +137,7 @@ def test_invalid_arguments_raise(subjects_dir, override):
 
 
 def test_config_file_is_deprecated_but_still_read(tmp_path):
-    from mne_rt.tools.tools import _get_params
+    from mne_rt._params import _get_params
 
     path = tmp_path / "config.yml"
     path.write_text("NF_modality:\n  sensor_power:\n    frange: [4, 8]\n", encoding="utf-8")
@@ -163,7 +163,7 @@ def test_fit_asr_before_baseline_raises(tmp_path):
 
 
 def test_fit_asr_happy_path(tmp_path):
-    from mne_rt.tools import ASRDenoiser
+    from mne_rt.preprocessing import ASRDenoiser
 
     nf = _make_rt_stream(tmp_path)
     nf.raw_baseline = _make_baseline_raw()
@@ -179,7 +179,7 @@ def test_fit_gedai_before_baseline_raises(tmp_path):
 
 
 def test_fit_gedai_band_filter_mode(tmp_path):
-    from mne_rt.tools import GEDAIDenoiser
+    from mne_rt.preprocessing import GEDAIDenoiser
 
     nf = _make_rt_stream(tmp_path)
     nf.raw_baseline = _make_baseline_raw()
@@ -303,7 +303,7 @@ def test_fit_maxwell_happy_path(tmp_path, meg_info):
 
 
 def test_run_orica_sets_instance(tmp_path):
-    from mne_rt.tools import ORICA
+    from mne_rt.preprocessing import ORICA
 
     nf = _make_rt_stream(tmp_path)
     nf.run_orica(n_channels=8, block_size=64)

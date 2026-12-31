@@ -9,7 +9,7 @@ electrode picks up both, while source power separates them.
 # %%
 # Two regions, in turns
 # ---------------------
-# :func:`~mne_rt.tools.simulate_raw` places a 10 Hz rhythm in a region of the
+# :func:`~mne_rt.simulation.simulate_label_rhythm` places a 10 Hz rhythm in a region of the
 # ``fsaverage`` template brain and projects it to 64 EEG electrodes. Here the
 # left lateral occipital region has 10 s bursts every 20 s, and the right one
 # has its bursts in between, so exactly one of them is active at a time after
@@ -20,19 +20,19 @@ import tempfile
 
 import matplotlib.pyplot as plt
 import numpy as np
+from mne.time_frequency import psd_array_welch
 from mne_lsl.lsl import local_clock
 
 from mne_rt import RTStream
-from mne_rt.tools import compute_bandpower, simulate_raw
+from mne_rt.simulation import simulate_label_rhythm
 
 bursts = dict(frequency=10.0, amplitude=40.0, duration=10.0, gap_duration=20.0)
 raws = [
-    simulate_raw(
+    simulate_label_rhythm(
         brain_label=f"lateraloccipital-{hemi}",
         n_repetition=4,
         start=start,
         add_eog_artifacts=False,
-        fname_save=tempfile.mkdtemp() + f"/sim_{hemi}-raw.fif",
         verbose=False,
         **bursts,
     )
@@ -98,18 +98,21 @@ active[stream_time + winsize / 2 < 20] = "none"
 picks = [info["ch_names"].index(ch) for ch in ("O1", "O2")]
 starts = np.round(stream_time * sfreq).astype(int)
 segment = np.arange(int(winsize * sfreq))
+
+
+def alpha_power(x):
+    """Each row's 8-13 Hz power (V²), estimated as sensor_power does by default:
+    Welch, 256-sample Hann segments overlapping by half."""
+    n_fft = min(256, x.shape[-1])
+    psd, freqs = psd_array_welch(
+        x, sfreq, fmin=8, fmax=13, n_fft=n_fft, n_overlap=n_fft // 2, window="hann", verbose=False
+    )
+    return psd.sum(axis=-1) * (freqs[1] - freqs[0])
+
+
 electrodes = {
     ch: np.array(
-        [
-            compute_bandpower(
-                data[[k]].take(s + segment, axis=1, mode="wrap"),
-                sfreq,
-                (8, 13),
-                method="welch",  # as sensor_power's defaults
-                relative=False,
-            )[0]
-            for s in starts
-        ]
+        [alpha_power(data[[k]].take(s + segment, axis=1, mode="wrap"))[0] for s in starts]
     )
     for ch, k in zip(("O1", "O2"), picks)
 }

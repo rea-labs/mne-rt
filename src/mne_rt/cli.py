@@ -1134,9 +1134,9 @@ def _cmd_demo(args) -> None:
     fname_sim = _pkg_root / "data" / "simulated" / "pericalcarine-lh_10Hz_1-raw.fif"
     if not fname_sim.is_file():
         # A pip install ships no recordings: simulate one (sensor space, no download).
-        from mne_rt.tools import simulate_nf_session
+        from mne_rt.simulation import simulate_nf_session
 
-        raw = simulate_nf_session(duration=300.0, rng_seed=0, verbose=False)[0]
+        raw = simulate_nf_session(duration=300.0, rng=0, verbose=False)[0]
         fname_sim = tmp / "demo-raw.fif"
         raw.save(fname_sim, verbose=False)
         _say.info("No bundled recording here; using a simulated one.")
@@ -1548,7 +1548,7 @@ def _check_flat_surf(surf: str, subjects_fs_dir, show_brain: bool) -> None:
     """Refuse ``--surf flat`` without flat patches before the session starts."""
     if not show_brain or surf != "flat":
         return
-    from mne_rt.tools.tools import _has_flat_patch
+    from mne_rt._surface import _has_flat_patch
 
     if not _has_flat_patch(subjects_fs_dir):
         where = subjects_fs_dir or "MNE's fsaverage"
