@@ -13,11 +13,29 @@ Version 1.4.0
 Enhancements
 ^^^^^^^^^^^^
 
+- The spectral modalities take a ``method_kw``, as MNE's ``compute_psd(method_kw=)``: the options of their spectral
+  estimate (Welch's ``nperseg``, multitaper's ``bandwidth``, …), refused before the session when the method does not
+  take them; :class:`~mne_rt.modalities.Entropy` takes its spectral estimate's as ``psd_method_kw``. Welch on a window
+  shorter than 256 samples no longer warns on every window.
+- :class:`~mne_rt.modalities.SpectralCentroid` takes a ``method`` and ``method_kw`` (the untapered FFT by default),
+  :class:`~mne_rt.modalities.IndividualPeakPower` estimates its windows with its ``method`` too (they were always
+  Welch, so ``method="multitaper"`` now changes them), and the
+  connectivity modalities take a ``method_kw`` for :func:`mne_connectivity.spectral_connectivity_time`, checked before
+  the session.
 - All modalities are classes, such as :class:`~mne_rt.modalities.SensorPower`, that ``modality=`` also takes. A
   band too narrow for the window's spectrum, an unknown ``entropy`` method or ``scp`` reference are refused before
   the session, instead of at its first window or, for ``scp``, not at all.
 - Each modality's formula, parameters and references are on its class's page, which replaces the Real-time Feature
   Modalities page.
+- The :ref:`API reference <api>` has a page per part of a session, as MNE-Python's, each listed with its classes in the
+  section navigation; links to the old page's sections still lead to them.
+- The :ref:`decoding` page explains what a decoder computes (common spatial patterns, with its formula), how it is
+  calibrated and validated, and what its probability becomes in a session.
+- The API pages list what a class inherits from an MNE-RT base (the modalities' :meth:`~mne_rt.Modality.fork`,
+  :class:`~mne_rt.viz.EvokedBrainPlot`'s methods), and their example tiles show a one-line hint.
+- A :ref:`documentation` page, as MNE-Python's, gathers the tutorials, the examples and the guides (visualisation,
+  protocols, artifact correction, decoding, latency, the command line) and a :ref:`glossary`; the navbar is Installation,
+  Documentation, API Reference and What's new.
 - Write your own neurofeedback feature as a :class:`~mne_rt.Modality` and give it to
   :meth:`~mne_rt.RTStream.record_main` beside the built-in modalities, or register it with
   :func:`~mne_rt.register_modality` to select it by name; see the
@@ -276,6 +294,17 @@ Bug fixes
 API changes
 ^^^^^^^^^^^
 
+- :class:`~mne_rt.modalities.SourcePower`'s ``method`` is now ``inverse_method``, as in
+  :class:`~mne_rt.modalities.SourceConnectivity` and :class:`~mne_rt.modalities.SourceGraph`; ``method`` still works,
+  with a FutureWarning, until 1.6. A session's saved parameters name it ``inverse_method``.
+- ``mne_rt.modalities.ModalityMixin`` is out of the API: it held only :class:`~mne_rt.RTStream`'s private helpers,
+  which a modality reads through :class:`~mne_rt.SessionContext`. The name is deprecated and will be removed in 1.6.
+- :class:`~mne_rt.viz.SessionMonitor` is in :mod:`mne_rt.viz` with the other viewers, though it needs no Qt;
+  ``mne_rt.SessionMonitor`` and ``mne_rt.monitor`` are deprecated and will be removed in 1.6.
+- :class:`~mne_rt.OSCSender` and :class:`~mne_rt.LSLSender` share one interface, :class:`~mne_rt.FeedbackSender`
+  (``send``, ``send_all``, ``close``), which a new transport subclasses to go in ``record_main(outputs=)``;
+  it gets the names as they are, or OSC's address-safe ones with ``address_safe_names = True``.
+  ``LSLSender.push`` and ``push_value`` are deprecated and will be removed in 1.6: use ``send_all`` and ``send``.
 - ``mne_rt.tools`` is deprecated and will be removed in 1.6: what it held is in :mod:`mne_rt.preprocessing`,
   :mod:`mne_rt.io` and :mod:`mne_rt.simulation`, and its helpers (``compute_bandpower`` and the others) are internal.
   Every old name, the NumPy, MNE and SciPy ones it re-exported by accident (``np``, ``welch``, …) included, answers

@@ -457,12 +457,12 @@ def test_multi_label_roi_equals_mean_over_all_its_sources(fsaverage_volume_model
 
 
 def _modality_obj(tmp_path, params, **attrs):
-    """A minimal ModalityMixin carrying just what the source preps read."""
+    """A minimal _ModalityMixin carrying just what the source preps read."""
     import mne
 
-    from mne_rt.modalities import ModalityMixin
+    from mne_rt.modalities import _ModalityMixin
 
-    class _Fake(ModalityMixin):
+    class _Fake(_ModalityMixin):
         pass
 
     obj = _Fake()
@@ -529,7 +529,7 @@ def stub_source(monkeypatch):
     import mne_rt.modalities as modalities
 
     model = _StubModel()
-    monkeypatch.setattr(modalities.ModalityMixin, "_get_source_model", lambda self, **kw: model)
+    monkeypatch.setattr(modalities._ModalityMixin, "_get_source_model", lambda self, **kw: model)
     monkeypatch.setattr(
         modalities,
         "resolve_rois",
@@ -633,7 +633,7 @@ def test_phase_metric_refused_on_a_magnitude_estimate(tmp_path, monkeypatch):
     import mne_rt.modalities as modalities
 
     model = _StubModel(supports_kernel=False)
-    monkeypatch.setattr(modalities.ModalityMixin, "_get_source_model", lambda self, **kw: model)
+    monkeypatch.setattr(modalities._ModalityMixin, "_get_source_model", lambda self, **kw: model)
     monkeypatch.setattr(
         modalities,
         "resolve_rois",
@@ -740,7 +740,7 @@ def test_an_old_source_graph_entry_s_pairs_give_way_to_its_pair(tmp_path):
 @pytest.mark.parametrize("frange", [(10.2, 10.8), (13, 8), (200, 300)])
 def test_a_source_power_band_with_no_bin_is_refused(tmp_path, stub_source, frange):
     """Every window's value would be the mean of nothing: NaN."""
-    obj = _modality_obj(tmp_path, {"rois": ["A"], "frange": frange, "method": "LCMV"})
+    obj = _modality_obj(tmp_path, {"rois": ["A"], "frange": frange, "inverse_method": "LCMV"})
     obj.winsize = 1.0
     with pytest.raises(ValueError, match="holds no frequency bin"):
         _prep_source(obj, "source_power")
@@ -1050,7 +1050,7 @@ def test_two_bands_share_one_source_model_and_kernel(tmp_path, monkeypatch):
         return real_roi_kernel(rois, mri_resolution=mri_resolution)
 
     model.roi_kernel = _counting_roi_kernel
-    monkeypatch.setattr(modalities.ModalityMixin, "_get_source_model", _fake_get_model)
+    monkeypatch.setattr(modalities._ModalityMixin, "_get_source_model", _fake_get_model)
     monkeypatch.setattr(
         modalities,
         "resolve_rois",
@@ -1140,3 +1140,111 @@ def test_a_volume_atlas_circle_runs_front_to_back(fsaverage_volume_model):
     assert nodes.index("ctx-lh-frontalpole") < nodes.index("ctx-lh-lateraloccipital")
     assert not any("White-Matter" in n or "Ventricle" in n for n in nodes)
     assert "Left-VentralDC" in nodes  # the ventral diencephalon: grey matter
+
+
+def test_source_connectivity_refuses_its_own_arguments_as_options(tmp_path, stub_source):
+    """As sensor_connectivity's (whose tests try the options on a window too)."""
+    base = {
+        "rois": ["Broca", "Wernicke"],
+        "atlas": "aparc+aseg",
+        "method": "coh",
+        "inverse_method": "LCMV",
+    }
+    for kw in ({"fmax": 30.0}, {"mode": "multitaper"}):
+        with pytest.raises(TypeError, match="method_kw"):
+            _prep_source(_modality_obj(tmp_path, {**base, "method_kw": kw}), "source_connectivity")
+
+
+@pytest.mark.parametrize(
+    "given",
+    [
+        {"source_power": {"method": "MNE"}},
+        {"source_power@left": {"method": "MNE"}},
+        {"method": "MNE"},  # the flat form
+    ],
+    ids=["nested", "instance", "flat"],
+)
+def test_source_power_s_method_is_now_inverse_method(given):
+    """Deprecated until 1.6, as source_connectivity and source_graph name it."""
+    from mne_rt._params import get_params
+
+    instance = "source_power@left" if "source_power@left" in given else None
+    with pytest.warns(FutureWarning, match="`method` is now `inverse_method`"):
+        params = get_params(None, "source_power", given, instance=instance)
+    assert params["inverse_method"] == "MNE" and "method" not in params
+
+
+def test_source_power_s_method_in_a_config_file_or_the_class(tmp_path):
+    from mne_rt._params import get_params
+    from mne_rt.modalities import SourcePower
+
+    config = tmp_path / "config.yml"
+    config.write_text("NF_modality:\n  source_power:\n    rois: [A]\n    method: LCMV\n")
+    with pytest.warns(FutureWarning, match="inverse_method"):
+        params = get_params(config, "source_power", {})
+    assert params["inverse_method"] == "LCMV" and "method" not in params
+    with pytest.warns(FutureWarning, match="inverse_method"):
+        mod = SourcePower(method="eLORETA")
+    assert mod.inverse_method == "eLORETA"
+    with pytest.warns(FutureWarning, match="inverse_method"):
+        assert mod.method == "eLORETA"
+    with pytest.raises(ValueError, match="same parameter"):
+        get_params(None, "source_power", {"method": "MNE", "inverse_method": "dSPM"})
+
+
+def test_source_power_refuses_both_names_and_feeds_an_old_prep_the_old_one(monkeypatch):
+    """A 1.3 _source_power_prep on the stream read params['method']."""
+    from mne_rt._modality import _MixinModality
+    from mne_rt.modalities import SourcePower
+
+    for args, kwargs in [
+        ((), {"inverse_method": "MNE", "method": "sLORETA"}),
+        ((), {"inverse_method": "dSPM", "method": "MNE"}),  # its default, given
+        (((8, 13), ["A"], None, "dSPM"), {"method": "MNE"}),  # given by position
+    ]:
+        with pytest.raises(ValueError, match="same parameter"):
+            SourcePower(*args, **kwargs)
+
+    class _Stream:
+        params = None
+
+        def _source_power(self, window):
+            return 0.0, 0.0
+
+        def _source_power_prep(self):
+            seen = self.params["method"]
+            self.params["frange"] = [9, 11]  # what it works out, the report reads
+            return {"seen": seen}
+
+    params = {"inverse_method": "LCMV", "frange": [8, 13]}
+    mod = _MixinModality(_Stream(), "source_power")
+    mod.prepare(type("Ctx", (), {"params": params})())
+    assert mod._kwargs == {"seen": "LCMV"}
+    assert params == {"inverse_method": "LCMV", "frange": [9, 11]}
+
+
+@pytest.mark.parametrize(
+    "prep, expected",
+    [
+        (lambda p: p.pop("method"), "LCMV"),  # takes the old name out
+        (lambda p: p.__setitem__("inverse_method", "MNE"), "MNE"),  # writes the new name
+        (lambda p: p.__setitem__("method", "eLORETA"), "eLORETA"),  # writes the old name
+    ],
+    ids=["pop-old", "write-new", "write-old"],
+)
+def test_what_an_old_prep_does_with_its_params_is_kept(prep, expected):
+    from mne_rt._modality import _MixinModality
+
+    class _Stream:
+        params = None
+
+        def _source_power(self, window):
+            return 0.0, 0.0
+
+        def _source_power_prep(self):
+            prep(self.params)
+            return {}
+
+    params = {"inverse_method": "LCMV"}
+    _MixinModality(_Stream(), "source_power").prepare(type("Ctx", (), {"params": params})())
+    assert params == {"inverse_method": expected}

@@ -6,6 +6,45 @@ from warnings import warn
 from mne_rt._naming import split_modality
 
 
+def _containers_copied(value):
+    """Dicts and lists copied, so no entry changes another's or the caller's;
+    what they hold otherwise (a model, a sender, MNE's Info or Forward, which
+    subclass dict) is kept, not copied."""
+    if type(value) is dict:
+        return {k: _containers_copied(v) for k, v in value.items()}
+    if type(value) is list:
+        return [_containers_copied(v) for v in value]
+    return value
+
+
+# Parameters renamed in 1.4, by modality: the old name still works until 1.6.
+_RENAMED = {"source_power": {"method": "inverse_method"}}
+
+
+def _renamed(base, entry):
+    """``entry`` with a renamed parameter's old name replaced, with a FutureWarning."""
+    renames = _RENAMED.get(base, {})
+    old = [k for k in entry if k in renames]
+    if not old:
+        return entry
+    from mne_rt._modality import _outside_stacklevel
+
+    for key in old:
+        new = renames[key]
+        if new in entry:
+            raise ValueError(f"{base}: {key!r} and {new!r} are the same parameter; give {new!r}.")
+        warn(
+            f"{base}'s `{key}` is now `{new}`; `{key}` will be removed in 1.6.",
+            FutureWarning,
+            stacklevel=_outside_stacklevel(),
+        )
+    return {renames.get(k, k): v for k, v in entry.items()}
+
+
+# Built-in modalities' estimate options, which an instance replaces rather than merges.
+_WHOLE = frozenset({"method_kw", "psd_method_kw"})
+
+
 def get_params(config_file, modality, modality_params, instance=None):
     """Load and update parameters for a given neurofeedback (NF) modality.
 
@@ -108,6 +147,7 @@ def _get_params(config_file, modality, modality_params, instance=None):
         }
         for name, entry in entries.items():
             if isinstance(entry, dict):
+                entries[name] = entry = _renamed(split_modality(name)[0], entry)
                 for key in unset.get(name, ()):
                     entry.setdefault(key, None)
         config.update(entries)
@@ -127,6 +167,7 @@ def _get_params(config_file, modality, modality_params, instance=None):
         raise ValueError(f"Unknown modality {base!r}{named}, must be one of {list(config)}")
 
     def _merge(params, overrides, named_as):
+        overrides = _renamed(base, overrides)
         unknown = set(overrides) - set(params)
         if unknown:
             raise ValueError(
@@ -135,10 +176,12 @@ def _get_params(config_file, modality, modality_params, instance=None):
             )
         for key, value in overrides.items():
             # Only dict-valued parameters merge; scalars and lists are replaced.
-            if isinstance(params[key], dict) and isinstance(value, dict):
-                params[key].update(value)
+            # Copied: an instance's entry must not change the base's dict, nor the caller's.
+            # An estimate's options go with its method: replaced whole.
+            if isinstance(params[key], dict) and isinstance(value, dict) and key not in _WHOLE:
+                params[key].update(_containers_copied(value))
             else:
-                params[key] = value
+                params[key] = _containers_copied(value)
 
     params = deepcopy(config[base])
     if modality_params:
