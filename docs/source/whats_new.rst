@@ -8,11 +8,14 @@ What's new
 Version 1.4.0
 --------------
 
-*unreleased*
+*2027-01-02*
 
 Enhancements
 ^^^^^^^^^^^^
 
+- :ref:`design` and :ref:`citing` pages under Documentation: the rules MNE-RT is built by, and how to cite it.
+- A :ref:`how-a-session-runs` page: what is prepared before the session, what each window goes through and in
+  which order, the clocks, the end of a run, and what is refused rather than approximated.
 - The spectral modalities take a ``method_kw``, as MNE's ``compute_psd(method_kw=)``: the options of their spectral
   estimate (Welch's ``nperseg``, multitaper's ``bandwidth``, …), refused before the session when the method does not
   take them; :class:`~mne_rt.modalities.Entropy` takes its spectral estimate's as ``psd_method_kw``. Welch on a window
@@ -142,6 +145,9 @@ Enhancements
 Bug fixes
 ^^^^^^^^^
 
+- :class:`~mne_rt.combiners.WeightedSumCombiner` divides by the sum of the weights' absolute values: weights summing to
+  zero gave 0.0 with a wrong warning, and weights summing below zero flipped the combined value's sign. Values change
+  for weights of both signs.
 - A function given ``verbose=`` puts MNE's log level back after the call, as it does MNE-RT's; it used to leave MNE at
   that level for the rest of the process.
 - A window where a modality has no value (``nan``) is recorded as one and left out of the smoothing, the z-score, the
@@ -363,6 +369,8 @@ API changes
 Documentation
 ^^^^^^^^^^^^^
 
+- An example combining two features into one feedback value, with a weighted sum, the distance from baseline and a
+  learned combiner side by side; each combiner's formula is now typeset.
 - A :ref:`roadmap` page: what is built and the larger goals ahead, as a tree.
 - :class:`~mne_rt.RTStream`'s reference lists what a session fills (``nf_data``, ``rewarded_data``, ``window_onsets``, the latencies, ...), with an example; :meth:`~mne_rt.RTStream.save` documents its saved columns and ``disconnect``.
 - Two examples on source space: why source power separates left and right occipital alpha that every electrode mixes, and how many epochs an evoked response needs before its source estimate stands out from the noise.

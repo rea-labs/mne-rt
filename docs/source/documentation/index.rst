@@ -26,6 +26,8 @@ recording played back as a stream.
 Guides
 ------
 
+- :doc:`session`: what happens before, during and after a session, window by
+  window.
 - :doc:`/visualization`: the live viewers, what each shows and when to use it.
 - :doc:`/protocols`: how each window is judged a success, with the formulas.
 - :doc:`/denoising`: the artifact correction methods, with the formulas.
@@ -37,6 +39,8 @@ Guides
 The project
 -----------
 
+- :doc:`design`: the rules MNE-RT is built by.
+- :doc:`citing`: how to cite MNE-RT.
 - :doc:`/whats_new`: the changes in each version.
 - :doc:`/roadmap`: what is built, and the larger goals ahead.
 
@@ -52,6 +56,7 @@ The project
    :hidden:
    :caption: Guides
 
+   session
    /visualization
    /protocols
    /denoising
@@ -64,4 +69,6 @@ The project
    :hidden:
    :caption: The project
 
+   design
+   citing
    /roadmap
